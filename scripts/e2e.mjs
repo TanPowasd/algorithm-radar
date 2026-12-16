@@ -610,6 +610,7 @@ try {
   ok('站长上传回放 → ok', upOwner.data?.ok === true, 'HTTP ' + upOwner.status + ' ' + JSON.stringify(upOwner.data && upOwner.data.replay))
   const repId = upOwner.data?.replay?.id
   ok('回放元数据记录了字节/步数/种子', upOwner.data?.replay?.bytes > 0 && upOwner.data?.replay?.steps === 1 && upOwner.data?.replay?.seed === 11, JSON.stringify(upOwner.data?.replay))
+  ok('回放以 Gzip 压缩存储（bytes 小于原始 JSON）', upOwner.data?.replay?.bytes < JSON.stringify(tinyReplay).length, JSON.stringify({ bytes: upOwner.data?.replay?.bytes, raw: JSON.stringify(tinyReplay).length }))
   const upContrib = await call(gina, 'POST', '/api/arena/replays', { replay: tinyReplay })
   ok('贡献者上传回放 → 403', upContrib.status === 403, 'HTTP ' + upContrib.status)
   const upAdmin = await call(admin, 'POST', '/api/arena/replays', { replay: tinyReplay })
@@ -899,6 +900,38 @@ try {
   await call(devB, 'POST', '/api/login', user('gina', 'ginapass12345'), { 'CF-Connecting-IP': '203.0.113.13' })
   ok('退出所有设备', (await call(devA, 'POST', '/api/logout', { all: true })).data?.ok
     && (await call(devB, 'GET', '/api/session')).data?.loggedIn === false)
+
+  // ---- 2026-11-01 /api/bootstrap 单 RTT 聚合与条件缓存回归 ----
+  const bootGuestJar = await prime(new Jar())
+  const guestBoot = await call(bootGuestJar, 'GET', '/api/bootstrap?view=compact')
+  const guestBootTag = guestBoot.headers.get('etag')
+  ok('/api/bootstrap 游客单次返回会话+数据+模型+榜单与子资源ETag',
+    guestBoot.status === 200
+    && guestBoot.data?.session?.loggedIn === false
+    && Array.isArray(guestBoot.data?.data?.records)
+    && Array.isArray(guestBoot.data?.models)
+    && Array.isArray(guestBoot.data?.contributors)
+    && Boolean(guestBootTag)
+    && Boolean(guestBoot.data?.etags?.data)
+    && Boolean(guestBoot.data?.etags?.models)
+    && Boolean(guestBoot.data?.etags?.contributors)
+    && guestBoot.headers.get('cache-control') === 'private, no-cache'
+    && guestBoot.headers.get('vary') === 'Cookie',
+    `HTTP ${guestBoot.status} etag=${guestBootTag}`)
+  const guestBoot304 = await call(bootGuestJar, 'GET', '/api/bootstrap?view=compact', undefined, { 'If-None-Match': guestBootTag })
+  ok('/api/bootstrap 游客条件读取命中 304', guestBoot304.status === 304 && guestBoot304.data === null)
+  ok('/api/bootstrap 子资源 ETag 可直接命中 /api/data 304',
+    (await call(bootGuestJar, 'GET', '/api/data?view=compact', undefined, { 'If-None-Match': guestBoot.data.etags.data })).status === 304)
+  ok('/api/bootstrap 子资源 ETag 可直接命中 /api/models 与 /api/contributors 304',
+    (await call(bootGuestJar, 'GET', '/api/models', undefined, { 'If-None-Match': guestBoot.data.etags.models })).status === 304
+    && (await call(bootGuestJar, 'GET', '/api/contributors', undefined, { 'If-None-Match': guestBoot.data.etags.contributors })).status === 304)
+  const ownerWithGuestTag = await call(owner, 'GET', '/api/bootstrap?view=compact', undefined, { 'If-None-Match': guestBootTag })
+  const ownerBootTag = ownerWithGuestTag.headers.get('etag')
+  ok('/api/bootstrap 跨身份隔离：站长携带游客 ETag 必须返回 200 完整身份视图',
+    ownerWithGuestTag.status === 200 && ownerWithGuestTag.data?.session?.loggedIn === true
+    && ownerWithGuestTag.data?.session?.role === 'owner' && ownerBootTag !== guestBootTag)
+  ok('/api/bootstrap 站长携带自身 ETag 命中 304',
+    (await call(owner, 'GET', '/api/bootstrap?view=compact', undefined, { 'If-None-Match': ownerBootTag })).status === 304)
 
 } catch (e) {
   failures.push(`流程异常：${e.message}`)

@@ -29,6 +29,8 @@ function RankBadge({ rank }) {
   return <span className={`mrank ${cls}`}>{rank}</span>
 }
 
+const zhCollator = new Intl.Collator('zh-Hans-CN')
+
 /**
  * decimal 可指定显示精度；true 兼容 5 位，false 保持旧整数显示。
  */
@@ -107,21 +109,27 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
     scope: ratingScope, mode, enabled: unitScore && mode !== 'status', cachePublic: publicDefault })
   const ratings = incremental.ratings
   const baseMetric = unitScore ? 'trajectory' : 'avgscore'
+  const baseScores = useMemo(
+    () => approved.map((r) => metricScore(r, baseMetric)),
+    [approved, baseMetric],
+  )
 
   // —— 列（AI）：按“每条记录全轮均分再平均”从高到低排 ——
   const series = useMemo(() => {
     const perModel = new Map()
-    for (const r of approved) {
-      const v = metricScore(r, baseMetric)
+    for (let i = 0; i < approved.length; i++) {
+      const v = baseScores[i]
       if (v === null) continue
-      if (!perModel.has(seriesKey(r))) perModel.set(seriesKey(r), [])
-      perModel.get(seriesKey(r)).push(v)
+      const key = seriesKey(approved[i])
+      let arr = perModel.get(key)
+      if (!arr) { arr = []; perModel.set(key, arr) }
+      arr.push(v)
     }
     // v2：只显示「有可显示数据」（至少有一轮算出加权分）的模型列；老版列出口径不变
     const s = onlyWithScore ? [...perModel.keys()] : seriesList(approved)
     if (unitScore) {
       return [...s].sort((a, b) => ((ratings.get(b)?.rating ?? -1) - (ratings.get(a)?.rating ?? -1))
-        || a.localeCompare(b, 'zh-Hans-CN'))
+        || zhCollator.compare(a, b))
     }
     const avgOf = new Map()
     for (const name of s) {
@@ -129,18 +137,20 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
       avgOf.set(name, arr?.length ? arr.reduce((a, c) => a + c, 0) / arr.length : -1)
     }
     return [...s].sort((a, b) => (avgOf.get(b) ?? -1) - (avgOf.get(a) ?? -1)
-      || a.localeCompare(b, 'zh-Hans-CN'))
-  }, [approved, unitScore, ratings, onlyWithScore, baseMetric])
+      || zhCollator.compare(a, b))
+  }, [approved, baseScores, unitScore, ratings, onlyWithScore])
 
   // —— 行（题目）：按每题整体均分从高到低排 ——
   const problems = useMemo(() => {
     const list = Object.values(data.problems || {})
     const byPid = new Map()
-    for (const r of approved) {
-      const v = metricScore(r, baseMetric)
+    for (let i = 0; i < approved.length; i++) {
+      const v = baseScores[i]
       if (v === null) continue
-      if (!byPid.has(r.pid)) byPid.set(r.pid, [])
-      byPid.get(r.pid).push(v)
+      const pid = approved[i].pid
+      let arr = byPid.get(pid)
+      if (!arr) { arr = []; byPid.set(pid, arr) }
+      arr.push(v)
     }
     const avgOf = new Map()
     for (const p of list) {
@@ -154,7 +164,7 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
       return (a.difficulty ?? 9) - (b.difficulty ?? 9) || a.pid.localeCompare(b.pid)
     })
     return list
-  }, [approved, data.problems, baseMetric])
+  }, [approved, baseScores, data.problems])
 
   // 只缩小可见行，不改变整体统计、题目排名或其他视图的数据。
   const visibleProblems = useMemo(() => {
@@ -165,13 +175,14 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
 
   const summary = useMemo(() => {
     const byModel = new Map()
-    for (const r of approved) {
+    for (let i = 0; i < approved.length; i++) {
+      const r = approved[i]
       const key = seriesKey(r)
       let b = byModel.get(key)
       if (!b) { b = { sum: 0, n: 0, passed: 0, total: 0 }; byModel.set(key, b) }
       b.total += 1
       if (isPassed(r)) b.passed += 1
-      const v = metricScore(r, mode === 'final' ? 'final' : baseMetric)
+      const v = mode === 'final' ? metricScore(r, 'final') : baseScores[i]
       if (v !== null) { b.sum += v; b.n += 1 }
     }
     const map = new Map()
@@ -185,7 +196,7 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
       })
     }
     return map
-  }, [approved, series, mode, baseMetric])
+  }, [approved, baseScores, series, mode])
 
   /* 十字高亮：命中行/列的格子打上 data-*-hit，靠 CSS 上色（避免逐格 re-render） */
   const clearHits = (table) => {
@@ -223,8 +234,36 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
   }, [])
   useEffect(() => () => cancelAnimationFrame(hoverFrame.current), [])
 
+  const onTableClick = useCallback((event) => {
+    const quickBtn = event.target.closest?.('button.quick-add[data-quick-pid]')
+    if (quickBtn) {
+      event.stopPropagation()
+      onQuickAdd?.(quickBtn.dataset.quickPid)
+      return
+    }
+    const probBtn = event.target.closest?.('button.matrix-problem[data-problem-pid]')
+    if (probBtn) {
+      onOpenDetail?.(probBtn.dataset.problemPid)
+      return
+    }
+    const cell = event.target.closest?.('td.mcell[data-pid][data-model]')
+    if (cell) {
+      onOpenDetail?.(cell.dataset.pid, cell.dataset.model)
+    }
+  }, [onOpenDetail, onQuickAdd])
+
+  const onTableKeyDown = useCallback((event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const cell = event.target.closest?.('td.mcell[data-pid][data-model]')
+    if (cell && cell === event.target) {
+      event.preventDefault()
+      onOpenDetail?.(cell.dataset.pid, cell.dataset.model)
+    }
+  }, [onOpenDetail])
+
   const active = MODES.find((m) => m.key === mode) || MODES[0]
   const isBest = active.best === 'level' || active.best === 'score'
+  const hasQuickAdd = Boolean(canSubmit && onQuickAdd)
 
   return (
     <div className={'matrix-surface' + (compactHeader ? ' compact-summary' : '')} id="matrix-card">
@@ -270,7 +309,7 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
           ratings={incremental.ratings} intervalsReady={incremental.status === 'ready'} summary={summary} mode={mode} unitScore={unitScore} decimal={decimal}
           url={url} onOpenDetail={onOpenDetail} onQuickAdd={canSubmit ? onQuickAdd : undefined} /></Suspense>
         : <div className="matrix-wrap" id="matrix-wrap" tabIndex={0} role="region" aria-label="评测矩阵，可横向滚动">
-        <table className="matrix" ref={tableRef} onMouseMove={onMove} onMouseLeave={onLeave}>
+        <table className="matrix" ref={tableRef} onMouseMove={onMove} onMouseLeave={onLeave} onClick={onTableClick} onKeyDown={onTableKeyDown}>
           <thead>
             <tr>
               <th className="row-head" data-r="-1">题目（按整体均分 ↓）</th>
@@ -286,7 +325,7 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
           <MatrixBody series={series} summary={summary} ratings={ratings} ratingStatus={incremental.status}
           visibleProblems={visibleProblems} grouped={grouped} mode={mode} active={active} isBest={isBest}
           unitScore={unitScore} decimal={decimal} blankEmpty={blankEmpty} emptyCell={emptyCell}
-          canSubmit={canSubmit} onQuickAdd={onQuickAdd} onOpenDetail={onOpenDetail} showThinking={uiPreferences.features.thinkingLabels} />
+          hasQuickAdd={hasQuickAdd} showThinking={uiPreferences.features.thinkingLabels} />
         </table>
       </div>}
       </MotionRegion>
@@ -317,7 +356,7 @@ export default function MatrixView({ onOpenDetail, onQuickAdd, canSubmit, decima
 
 // Keep the expensive cells stable while the search field receives urgent updates.
 const MatrixBody = memo(function MatrixBody({ series, summary, ratings, ratingStatus, visibleProblems, grouped,
-  mode, active, isBest, unitScore, decimal, blankEmpty, emptyCell, canSubmit, onQuickAdd, onOpenDetail, showThinking }) {
+  mode, active, isBest, unitScore, decimal, blankEmpty, emptyCell, hasQuickAdd, showThinking }) {
   return (<tbody>
             <tr className="sum-row">
               <th className="row-head" data-r="sum">{unitScore && mode !== 'status' ? <>rating<span className="sum-sub">方差 (±SD)</span></> : unitScore ? 'rating' : '整体'}</th>
@@ -362,22 +401,18 @@ const MatrixBody = memo(function MatrixBody({ series, summary, ratings, ratingSt
             </tr>
             {visibleProblems.map(({ problem, rank }, index) => <MatrixRow key={problem.pid} p={problem} rank={rank} pi={index}
               series={series} grouped={grouped} mode={mode} active={active} isBest={isBest} unitScore={unitScore}
-              decimal={decimal} blankEmpty={blankEmpty} emptyCell={emptyCell} canSubmit={canSubmit}
-              onQuickAdd={onQuickAdd} onOpenDetail={onOpenDetail} showThinking={showThinking} />)}
+              decimal={decimal} blankEmpty={blankEmpty} emptyCell={emptyCell} hasQuickAdd={hasQuickAdd}
+              showThinking={showThinking} />)}
           </tbody>)
 })
 
 // Individual rows let React yield between rows, and rating-only updates reuse unchanged cells.
 const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, active, isBest,
-  unitScore, decimal, blankEmpty, emptyCell, canSubmit, onQuickAdd, onOpenDetail, showThinking }) {
-  const cellKeyboard = (pid, model) => ({
+  unitScore, decimal, blankEmpty, emptyCell, hasQuickAdd, showThinking }) {
+  const cellInteractive = (pid, model) => ({
     tabIndex: 0,
-    onKeyDown: (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault()
-        onOpenDetail?.(pid, model)
-      }
-    },
+    'data-pid': pid,
+    'data-model': model,
     'aria-description': `${pid} · ${model}，按回车查看测评详情`,
   })
 
@@ -390,7 +425,7 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                 >
                   <RankBadge rank={rank} />
                   <span className="r-title">
-                    <button className="matrix-problem" onClick={() => onOpenDetail?.(p.pid)}>{p.title || '（未命名）'}</button>
+                    <button className="matrix-problem" data-problem-pid={p.pid}>{p.title || '（未命名）'}</button>
                   </span>
                   <span className="matrix-row-meta"><PidLink pid={p.pid} /> · {difficultyName(p.difficulty)}</span>
                 </th>
@@ -401,10 +436,10 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                     return (
                       <td key={s} className="mcell none" {...cellProps} title="该模型尚未作答本题">
                         ·
-                        {canSubmit && onQuickAdd && (
+                        {hasQuickAdd && (
                           <button
                             className="quick-add"
-                            onClick={(e) => { e.stopPropagation(); onQuickAdd(p.pid) }}
+                            data-quick-pid={p.pid}
                             title="为该题提交测评"
                           >+</button>
                         )}
@@ -418,10 +453,9 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                     const label = c.kind === 'ac' ? 'AC' : c.kind === 'fail' ? '未过' : '放弃'
                     return (
                       <td
-                        key={s} className={`mcell ${cls}`} {...cellProps} {...(disabled ? {} : cellKeyboard(p.pid, s))}
+                        key={s} className={`mcell ${cls}`} {...cellProps} {...(disabled ? {} : cellInteractive(p.pid, s))}
                         aria-disabled={disabled || undefined}
                         title={`${c.passed}/${c.total} 条最终通过`}
-                        onClick={disabled ? undefined : () => onOpenDetail && onOpenDetail(p.pid, s)}
                       >{label}</td>
                     )
                   }
@@ -431,10 +465,9 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                       const cls = c.kind === 'ac' ? 'ac' : c.kind === 'fail' ? 'fail' : 'giveup'
                       return (
                         <td
-                          key={s} className={`mcell ${blankEmpty ? '' : cls} score-na`} {...cellProps} {...(unitScore ? {} : cellKeyboard(p.pid, s))}
+                          key={s} className={`mcell ${blankEmpty ? '' : cls} score-na`} {...cellProps} {...(unitScore ? {} : cellInteractive(p.pid, s))}
                           aria-disabled={unitScore || undefined}
                           title={blankEmpty ? '缺该轮时间/内存，算不出加权分（不显示原始分）' : `${THINKING_LABELS[c.thinking] || c.thinking} 无有效分数`}
-                          onClick={unitScore ? undefined : () => onOpenDetail && onOpenDetail(p.pid, s)}
                         >{emptyCell}</td>
                       )
                     }
@@ -442,9 +475,8 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                     const lv = THINKING_LABELS[c.thinking] || c.thinking
                     return (
                       <td
-                        key={s} className={`mcell ${scoreTierClass(Math.round(c.value))}`} {...cellProps} {...cellKeyboard(p.pid, s)}
+                        key={s} className={`mcell ${scoreTierClass(Math.round(c.value))}`} {...cellProps} {...cellInteractive(p.pid, s)}
                         title={`${s} · ${p.pid}\n思考等级 ${lv}（${c.n} 条记录 / ${c.rounds} 个有分数轮次）\n同题同模型共 ${c.total} 条记录，本格只取${active.best === 'level' ? '等级最高' : '分数最高'}的那批`}
-                        onClick={() => onOpenDetail && onOpenDetail(p.pid, s)}
                       >{v}{showThinking && <span className="lv">{lv}</span>}</td>
                     )
                   }
@@ -454,9 +486,8 @@ const MatrixRow = memo(function MatrixRow({ p, rank, pi, series, grouped, mode, 
                   const avg = fmtScore(info.avg, decimal)
                   return (
                     <td
-                      key={s} className={`mcell ${scoreTierClass(Math.round(info.avg))}`} {...cellProps} {...cellKeyboard(p.pid, s)}
+                      key={s} className={`mcell ${scoreTierClass(Math.round(info.avg))}`} {...cellProps} {...cellInteractive(p.pid, s)}
                       title={unitScore && mode !== 'final' ? `n=${info.n}（有效加权记录）` : `n=${info.n}（有分数轮次）`}
-                      onClick={() => onOpenDetail && onOpenDetail(p.pid, s)}
                     >{avg}</td>
                   )
                 })}

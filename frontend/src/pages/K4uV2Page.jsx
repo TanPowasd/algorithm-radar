@@ -75,16 +75,33 @@ export default function K4uV2Page() {
     url.set('v', nextView, { replace: false })
   }, [url, features.records])
   const openDetail = useCallback((pid, model) => setDrawer({ pid, model, raw: view === 'score' }), [view])
-  const openForm = (pid = null) => { setDrawer(null); setFormState({ edit: null, lockPid: pid }) }
-  const editRecord = (record) => {
+  const openForm = useCallback((pid = null) => {
+    setDrawer(null)
+    setFormState({ edit: null, lockPid: pid })
+  }, [])
+  const editRecord = useCallback((record) => {
     setDrawer(null)
     setFormState({ edit: (source.records || []).find((r) => r.id === record.id) || record, lockPid: null })
-  }
+  }, [source.records])
+  const openPublish = useCallback(() => setPublishOpen(true), [])
+  const openImport = useCallback(() => setImportOpen(true), [])
+  const closeDrawer = useCallback(() => setDrawer(null), [])
+  const closeForm = useCallback(() => setFormState(null), [])
+  const closePublish = useCallback(() => setPublishOpen(false), [])
+  const closeImport = useCallback(() => setImportOpen(false), [])
+  const hud = useMemo(
+    () => ({ samples: dataset.records.length, models: app.models.length, view }),
+    [dataset.records.length, app.models.length, view],
+  )
+  const drawerApp = useMemo(
+    () => (drawer ? { ...app, data: drawer.raw ? source : dataset } : null),
+    [app, drawer, source, dataset],
+  )
   useHotkeys({ 1: () => setView('score'), 2: () => setView('rating'), 3: () => setView('table'),
     t: app.toggleTheme, r: app.retryNow,
     w: () => app.setWidthMode(app.widthMode === 'full' ? 'narrow' : 'full') }, [setView, app])
 
-  const filters = <details className="benchmark-filters" open={filtersOpen} onToggle={(event) => {
+  const filters = useMemo(() => <details className="benchmark-filters" open={filtersOpen} onToggle={(event) => {
     const open = event.currentTarget.open
     setFiltersOpen(open)
     try {localStorage.setItem('radar.analysisFiltersExpanded', String(open))} catch { /* Optional UI storage. */ }
@@ -95,7 +112,7 @@ export default function K4uV2Page() {
       {(focusModels.size > 0 || focusContributor != null) && <span>{focusModels.size ? `已选 ${focusModels.size} 个模型` : '全部模型'} · {focusContributor == null ? '全部贡献者' : '已选择贡献者'}</span>}
     </summary>
     {filtersOpen && <Suspense fallback={<div className="hint">加载筛选…</div>}><div className="analysis-filters"><ModelFilter /><ContributorFilter /></div></Suspense>}
-  </details>
+  </details>, [filtersOpen, focusModels.size, focusContributor])
 
   // Preserve links to the former embedded competition view without a duplicate tab.
   if (requested === 'arena' && features.competitions) {
@@ -106,8 +123,7 @@ export default function K4uV2Page() {
   return (
     <>
       <a className="skip-link" href="#benchmark-panel">跳到评测内容</a>
-      <Topbar onOpenPublish={() => setPublishOpen(true)} onOpenImport={() => setImportOpen(true)}
-        hud={{ samples: dataset.records.length, models: app.models.length, view }} />
+      <Topbar onOpenPublish={openPublish} onOpenImport={openImport} hud={hud} />
       <main className="layout benchmark-layout">
         <PageHeading title="模型解题评测" description="从真实作答记录出发，比较模型的分数与解题能力。" eyebrow="ALGORITHM RADAR / BENCHMARK">
             <button className="icon-btn" onClick={app.retryNow} title="刷新数据" aria-label="刷新数据"><RefreshCw size={18} /></button>
@@ -149,14 +165,14 @@ export default function K4uV2Page() {
         <footer className="foot">算法雷达 · AI vs 洛谷</footer>
       </main>
       <Suspense fallback={null}>
-        {drawer && <AppContext.Provider value={{ ...app, data: drawer.raw ? source : dataset }}>
-          <ProblemDrawer pid={drawer.pid} highlightModel={drawer.model} onClose={() => setDrawer(null)}
+        {drawer && drawerApp && <AppContext.Provider value={drawerApp}>
+          <ProblemDrawer pid={drawer.pid} highlightModel={drawer.model} onClose={closeDrawer}
             onSubmitClick={app.isContributor ? () => openForm(drawer.pid) : undefined}
             onEditRecord={editRecord} blankEmpty decimal={drawer.raw ? 2 : 5} />
         </AppContext.Provider>}
-        {formState && <RecordFormModal perfFields editRecord={formState.edit} lockPid={formState.lockPid} onClose={() => setFormState(null)} />}
-        {publishOpen && <PublishModal onClose={() => setPublishOpen(false)} />}
-        {importOpen && <ImportModal onClose={() => setImportOpen(false)} />}
+        {formState && <RecordFormModal perfFields editRecord={formState.edit} lockPid={formState.lockPid} onClose={closeForm} />}
+        {publishOpen && <PublishModal onClose={closePublish} />}
+        {importOpen && <ImportModal onClose={closeImport} />}
       </Suspense>
     </>
   )

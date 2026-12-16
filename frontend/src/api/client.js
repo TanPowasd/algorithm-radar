@@ -17,6 +17,17 @@ export function clearApiCache() {
   inFlight.clear()
 }
 
+export function primeApiCache(path, etag, data) {
+  if (!path || !etag || data === undefined) return
+  responseCache.delete(path)
+  responseCache.set(path, { etag, data })
+  if (responseCache.size > 64) responseCache.delete(responseCache.keys().next().value)
+}
+
+export function getApiEtag(path) {
+  return responseCache.get(path)?.etag || ''
+}
+
 export function invalidateIdentity() {
   clearApiCache()
   if (typeof window !== 'undefined') window.dispatchEvent(new Event('radar:identity-change'))

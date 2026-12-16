@@ -125,6 +125,37 @@ export async function readValidator(db: D1Database): Promise<string> {
     return `${m.get("cache_epoch") || "0"}:${Number(m.get("revision") ?? 0) || 0}`;
 }
 
+export function fnv1aHex(input: string): string {
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+        hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+    }
+    return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+const publicDataCache = new WeakMap<D1Database, Map<string, { validator: string; body: string }>>();
+
+export function hasCachedPublicData(db: D1Database, compact: boolean): boolean {
+    return Boolean(publicDataCache.get(db)?.has(compact ? "compact" : "full"));
+}
+
+export function getCachedPublicData(db: D1Database, validator: string, compact: boolean): string | null {
+    const entry = publicDataCache.get(db)?.get(compact ? "compact" : "full");
+    return entry && entry.validator === validator ? entry.body : null;
+}
+
+export function setCachedPublicData(db: D1Database, validator: string, compact: boolean, body: string): void {
+    let cache = publicDataCache.get(db);
+    if (!cache) {
+        cache = new Map();
+        publicDataCache.set(db, cache);
+    }
+    const mode = compact ? "compact" : "full";
+    cache.delete(mode);
+    cache.set(mode, { validator, body });
+    if (cache.size > 4) cache.delete(cache.keys().next().value!);
+}
+
 export async function getRevision(db: D1Database): Promise<number> {
     const row = await db.prepare("SELECT CAST(value AS INTEGER) AS n FROM meta WHERE key = 'revision'").first<{ n: number }>();
     return row?.n ?? 0;
@@ -243,6 +274,235 @@ export async function contributorStats(db: D1Database): Promise<AuthorStat[]> {
         models: Number(r.models) || 0,
         lastDate: String(r.lastDate ?? ""),
     }));
+}
+
+export interface ContributorItem {
+    uid: number | null;
+    username: string;
+    nickname: string;
+    role: string;
+    joinedAt: string;
+    contributions: number;
+    problems: number;
+    models: number;
+    lastDate: string;
+}
+
+export interface BootstrapValidator {
+    epoch: string;
+    revision: number;
+    userCount: number;
+    usersHash: string;
+}
+
+export interface CachedPublicBootstrap {
+    validator: string;
+    userCount: number;
+    dataJson: string;
+    modelsJson: string;
+    contributorsJson: string;
+}
+
+const publicBootstrapCache = new WeakMap<D1Database, Map<string, CachedPublicBootstrap>>();
+
+export function hasCachedPublicBootstrap(db: D1Database, compact: boolean): boolean {
+    return Boolean(publicBootstrapCache.get(db)?.has(compact ? "compact" : "full"));
+}
+
+export function getCachedPublicBootstrap(db: D1Database, validator: string, compact: boolean): CachedPublicBootstrap | null {
+    const entry = publicBootstrapCache.get(db)?.get(compact ? "compact" : "full");
+    return entry && entry.validator === validator ? entry : null;
+}
+
+function setCachedPublicBootstrap(db: D1Database, compact: boolean, entry: CachedPublicBootstrap): void {
+    let cache = publicBootstrapCache.get(db);
+    if (!cache) {
+        cache = new Map();
+        publicBootstrapCache.set(db, cache);
+    }
+    const mode = compact ? "compact" : "full";
+    cache.delete(mode);
+    cache.set(mode, entry);
+    if (cache.size > 4) cache.delete(cache.keys().next().value!);
+}
+
+function computeUsersHash(userCount: number, activeRows: any[]): string {
+    const sig = activeRows
+        .map((u) => `${u.id}:${u.username}:${u.nickname ?? ""}:${u.role}:${u.created_at}`)
+        .join("|");
+    return fnv1aHex(`${userCount}#${sig}`);
+}
+
+function assembleContributors(activeRows: any[], statRows: any[], legacyRow: any): ContributorItem[] {
+    const byUid = new Map<number, AuthorStat>();
+    for (const r of statRows) {
+        byUid.set(Number(r.uid), {
+            uid: Number(r.uid),
+            total: Number(r.total) || 0,
+            problems: Number(r.problems) || 0,
+            models: Number(r.models) || 0,
+            lastDate: String(r.lastDate ?? ""),
+        });
+    }
+    const contributors: ContributorItem[] = activeRows.map((u) => {
+        const b = byUid.get(Number(u.id));
+        return {
+            uid: Number(u.id),
+            username: String(u.username),
+            nickname: String(u.nickname ?? ""),
+            role: String(u.role),
+            joinedAt: String(u.created_at ?? ""),
+            contributions: b?.total ?? 0,
+            problems: b?.problems ?? 0,
+            models: b?.models ?? 0,
+            lastDate: b?.lastDate ?? "",
+        };
+    });
+    const legacyTotal = Number(legacyRow?.total) || 0;
+    if (legacyTotal > 0) {
+        contributors.push({
+            uid: null,
+            username: "全民制作人",
+            nickname: "",
+            role: "legacy",
+            joinedAt: "",
+            contributions: legacyTotal,
+            problems: Number(legacyRow?.problems) || 0,
+            models: Number(legacyRow?.models) || 0,
+            lastDate: String(legacyRow?.lastDate ?? ""),
+        });
+    }
+    return contributors;
+}
+
+const CONTRIBUTOR_STATS_SQL =
+    "SELECT u.id AS uid, COUNT(*) AS total, COUNT(DISTINCT r.pid) AS problems," +
+    " COUNT(DISTINCT r.model) AS models, MAX(r.date) AS lastDate" +
+    " FROM records r JOIN problems p ON p.pid = r.pid JOIN models m ON m.name = r.model" +
+    " JOIN users u ON u.status = 'active' AND " + RECORD_OWNED_BY_USER +
+    " WHERE r.status = 'approved' AND r.deleted_at IS NULL" +
+    " GROUP BY u.id";
+
+const LEGACY_CONTRIBUTOR_SQL =
+    "SELECT COUNT(*) AS total, COUNT(DISTINCT r.pid) AS problems, COUNT(DISTINCT r.model) AS models," +
+    " MAX(r.date) AS lastDate" +
+    " FROM records r JOIN problems p ON p.pid = r.pid JOIN models m ON m.name = r.model" +
+    " WHERE r.status = 'approved' AND r.deleted_at IS NULL" +
+    " AND NOT EXISTS (SELECT 1 FROM users u WHERE u.status = 'active' AND " + RECORD_OWNED_BY_USER + ")";
+
+export async function readBootstrapValidator(db: D1Database): Promise<BootstrapValidator> {
+    const [metaRes, countRes, usersRes] = await db.batch<any>([
+        db.prepare("SELECT key, value FROM meta WHERE key IN ('revision', 'cache_epoch')"),
+        db.prepare("SELECT COUNT(*) AS n FROM users"),
+        db.prepare("SELECT id, username, nickname, role, created_at FROM users WHERE status = 'active' ORDER BY created_at"),
+    ]);
+    const metaMap = new Map((metaRes.results || []).map((r: any) => [r.key, r.value]));
+    const epoch = String(metaMap.get("cache_epoch") || "0");
+    const revision = Number(metaMap.get("revision") ?? 0) || 0;
+    const userCount = Number(countRes.results?.[0]?.n) || 0;
+    const activeRows = usersRes.results || [];
+    return { epoch, revision, userCount, usersHash: computeUsersHash(userCount, activeRows) };
+}
+
+export async function contributorsSnapshot(db: D1Database): Promise<{
+    epoch: string;
+    revision: number;
+    usersHash: string;
+    contributors: ContributorItem[];
+}> {
+    const [metaRes, countRes, usersRes, statsRes, legacyRes] = await db.batch<any>([
+        db.prepare("SELECT key, value FROM meta WHERE key IN ('revision', 'cache_epoch')"),
+        db.prepare("SELECT COUNT(*) AS n FROM users"),
+        db.prepare("SELECT id, username, nickname, role, created_at FROM users WHERE status = 'active' ORDER BY created_at"),
+        db.prepare(CONTRIBUTOR_STATS_SQL),
+        db.prepare(LEGACY_CONTRIBUTOR_SQL),
+    ]);
+    const metaMap = new Map((metaRes.results || []).map((r: any) => [r.key, r.value]));
+    const epoch = String(metaMap.get("cache_epoch") || "0");
+    const revision = Number(metaMap.get("revision") ?? 0) || 0;
+    const userCount = Number(countRes.results?.[0]?.n) || 0;
+    const activeRows = usersRes.results || [];
+    const usersHash = computeUsersHash(userCount, activeRows);
+    const contributors = assembleContributors(activeRows, statsRes.results || [], legacyRes.results?.[0]);
+    return { epoch, revision, usersHash, contributors };
+}
+
+export async function bootstrapSnapshot(
+    db: D1Database,
+    userId: number | null,
+    adminLike: boolean,
+    opts: { compact?: boolean; scope: string },
+): Promise<{
+    epoch: string;
+    revision: number;
+    userCount: number;
+    usersHash: string;
+    dataJson: string;
+    modelsJson: string;
+    contributorsJson: string;
+}> {
+    const published = "r.status = 'approved' AND EXISTS (SELECT 1 FROM problems p WHERE p.pid = r.pid) " +
+        "AND EXISTS (SELECT 1 FROM models m WHERE m.name = r.model)";
+    const pending = adminLike ? "r.status = 'pending'"
+        : userId !== null ? "r.status = 'pending' AND r.author_id = ?1" : "0";
+    const condition = adminLike || userId !== null ? `(${published}) OR (${pending})` : published;
+    let recStmt = db.prepare(`SELECT r.* FROM records r WHERE r.deleted_at IS NULL AND (${condition}) ORDER BY r.created_at, r.id`);
+    if (userId !== null && !adminLike) recStmt = recStmt.bind(userId);
+    const compact = Boolean(opts.compact);
+    const problemColumns = compact
+        ? "pid, title, difficulty, tags, categories, manual, prompt, time_limit, total_time_limit, test_cases, memory_limit, has_attachments, fetched_at, (content <> '') AS has_content"
+        : "*";
+    const [recsRes, probsRes, metaRes, modsRes, countRes, usersRes, statsRes, legacyRes] = await db.batch<any>([
+        recStmt,
+        db.prepare(`SELECT ${problemColumns} FROM problems`),
+        db.prepare("SELECT key, value FROM meta WHERE key IN ('revision', 'updatedAt', 'cache_epoch')"),
+        db.prepare("SELECT id, name, vendor, note, created_at FROM models ORDER BY name COLLATE NOCASE"),
+        db.prepare("SELECT COUNT(*) AS n FROM users"),
+        db.prepare("SELECT id, username, nickname, role, created_at FROM users WHERE status = 'active' ORDER BY created_at"),
+        db.prepare(CONTRIBUTOR_STATS_SQL),
+        db.prepare(LEGACY_CONTRIBUTOR_SQL),
+    ]);
+    const metaMap = new Map((metaRes.results || []).map((r: any) => [r.key, r.value]));
+    const revision = Number(metaMap.get("revision") ?? 0) || 0;
+    const epoch = String(metaMap.get("cache_epoch") || "0");
+    const updatedAt = String(metaMap.get("updatedAt") ?? "");
+    const userCount = Number(countRes.results?.[0]?.n) || 0;
+    const activeRows = usersRes.results || [];
+    const usersHash = computeUsersHash(userCount, activeRows);
+    const problems: Record<string, any> = {};
+    for (const row of probsRes.results || []) {
+        const p = mapProblem(row);
+        if (compact) {
+            const { content: _content, ...summary } = p;
+            problems[p.pid] = { ...summary, hasPrompt: Boolean(summary.prompt.trim()) };
+        } else {
+            problems[p.pid] = p;
+        }
+    }
+    const records = (recsRes.results || []).map(mapRec);
+    const models = (modsRes.results || []).map(mapModel);
+    const contributors = assembleContributors(activeRows, statsRes.results || [], legacyRes.results?.[0]);
+    const dataJson = JSON.stringify({
+        epoch,
+        revision,
+        scope: opts.scope,
+        updatedAt,
+        records,
+        problems,
+    });
+    const modelsJson = JSON.stringify(models);
+    const contributorsJson = JSON.stringify(contributors);
+    if (opts.scope === "public") {
+        setCachedPublicData(db, `${epoch}:${revision}`, compact, dataJson);
+        setCachedPublicBootstrap(db, compact, {
+            validator: `${epoch}:${revision}:${usersHash}`,
+            userCount,
+            dataJson,
+            modelsJson,
+            contributorsJson,
+        });
+    }
+    return { epoch, revision, userCount, usersHash, dataJson, modelsJson, contributorsJson };
 }
 
 // ---------------------------------------------------------------- 记录操作
@@ -586,6 +846,16 @@ export async function listModels(db: D1Database): Promise<ModelView[]> {
         .prepare("SELECT id, name, vendor, note, created_at FROM models ORDER BY name COLLATE NOCASE")
         .all<any>();
     return (results || []).map(mapModel);
+}
+
+export async function modelsSnapshot(db: D1Database): Promise<{ validator: string; models: ModelView[] }> {
+    const [modsRes, metaRes] = await db.batch<any>([
+        db.prepare("SELECT id, name, vendor, note, created_at FROM models ORDER BY name COLLATE NOCASE"),
+        db.prepare("SELECT key, value FROM meta WHERE key IN ('revision', 'cache_epoch')"),
+    ]);
+    const metaMap = new Map((metaRes.results || []).map((r: any) => [r.key, r.value]));
+    const validator = `${metaMap.get("cache_epoch") || "0"}:${Number(metaMap.get("revision") ?? 0) || 0}`;
+    return { validator, models: (modsRes.results || []).map(mapModel) };
 }
 
 function checkModelFields(name: string, vendor: string, note: string) {
@@ -1070,6 +1340,26 @@ export async function lookupCompetitionId(db: D1Database, key: string): Promise<
     return row?.id ?? null;
 }
 
+export interface CompetitionHeader {
+    competition: Competition;
+    revision: number;
+}
+
+export async function lookupCompetitionHeader(db: D1Database, key: string): Promise<CompetitionHeader | null> {
+    const k = String(key ?? "").trim().toLowerCase();
+    if (!k) return null;
+    const row = await db.prepare(
+        "SELECT c.id, c.slug, c.name, c.subtitle, c.rules_url, c.engine_sha, c.score_model, c.status, c.sort, c.created_at, " +
+        "COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m WHERE m.key = 'arena_revision:' || c.id), 0) AS revision " +
+        "FROM competitions c WHERE (c.id = ?1 OR c.slug = ?1) AND c.deleted_at IS NULL",
+    ).bind(k).first<any>();
+    if (!row) return null;
+    return {
+        competition: mapCompetitionRow(row),
+        revision: Number(row.revision) || 0,
+    };
+}
+
 export const COMPETITION_MAX_ROWS = 50;
 export const COMPETITION_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const COMPETITION_SCORE_MODELS = ["1v1_cash", "weighted_rank", "other"];
@@ -1355,6 +1645,48 @@ export async function arenaSnapshot(db: D1Database, competitionId: string, inclu
         replays: (replays?.results || []).map(mapArenaReplayRow),
         revision: Number(meta.results?.[0]?.value) || 0,
     };
+}
+
+const arenaSnapCache = new WeakMap<D1Database, Map<string, {
+    revision: number;
+    hasReplays: boolean;
+    snap: ArenaDataSnapshot;
+}>>();
+
+export function hasCachedArenaSnapshot(db: D1Database, competitionId: string, includeReplays = false): boolean {
+    const entry = arenaSnapCache.get(db)?.get(competitionId);
+    return Boolean(entry && (!includeReplays || entry.hasReplays));
+}
+
+export async function cachedArenaSnapshot(
+    db: D1Database,
+    competitionId: string,
+    knownRevision: number | null,
+    includeReplays = false,
+): Promise<ArenaDataSnapshot> {
+    let cache = arenaSnapCache.get(db);
+    if (!cache) {
+        cache = new Map();
+        arenaSnapCache.set(db, cache);
+    }
+    if (knownRevision !== null) {
+        const entry = cache.get(competitionId);
+        if (entry && entry.revision === knownRevision && (!includeReplays || entry.hasReplays)) {
+            cache.delete(competitionId);
+            cache.set(competitionId, entry);
+            return entry.snap;
+        }
+    }
+    const snap = await arenaSnapshot(db, competitionId, includeReplays);
+    const prev = cache.get(competitionId);
+    const mergedSnap: ArenaDataSnapshot = !includeReplays && prev && prev.revision === snap.revision && prev.hasReplays
+        ? { matches: snap.matches, replays: prev.snap.replays, revision: snap.revision }
+        : snap;
+    const hasReplays = includeReplays || Boolean(prev && prev.revision === snap.revision && prev.hasReplays);
+    cache.delete(competitionId);
+    cache.set(competitionId, { revision: snap.revision, hasReplays, snap: mergedSnap });
+    if (cache.size > 8) cache.delete(cache.keys().next().value!);
+    return mergedSnap;
 }
 
 export function arenaMatchPage(rows: ArenaMatch[], rawLimit: string | null, cursor: string | null) {
@@ -1742,6 +2074,19 @@ export function replayObjectKey(id: string): string {
     return "replays/" + id + ".json";
 }
 
+export async function gzipText(text: string): Promise<ArrayBuffer> {
+    const stream = new Response(text).body!.pipeThrough(new CompressionStream("gzip"));
+    return new Response(stream).arrayBuffer();
+}
+
+export function decodeReplayBody(buf: ArrayBuffer): BodyInit {
+    const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+    if (head.byteLength === 2 && head[0] === 0x1f && head[1] === 0x8b) {
+        return new Response(buf).body!.pipeThrough(new DecompressionStream("gzip"));
+    }
+    return buf;
+}
+
 async function sha256Hex(text: string): Promise<string> {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -1776,12 +2121,14 @@ export async function addArenaReplay(db: D1Database, bucket: R2Bucket, raw: any,
     const aName = arenaName(meta.aName ?? labels[0] ?? "", "A 方名称");
     const bName = arenaName(meta.bName ?? labels[1] ?? "", "B 方名称");
     const text = JSON.stringify(body);
-    const bytes = new TextEncoder().encode(text).length;
-    if (bytes > ARENA_REPLAY_MAX_BYTES) {
-        throw badRequest("回放过大（" + Math.round(bytes / 1024) + " KB；上限 " + (ARENA_REPLAY_MAX_BYTES / 1024 / 1024) + " MB）");
+    const rawBytes = new TextEncoder().encode(text).length;
+    if (rawBytes > ARENA_REPLAY_MAX_BYTES) {
+        throw badRequest("回放过大（" + Math.round(rawBytes / 1024) + " KB；上限 " + (ARENA_REPLAY_MAX_BYTES / 1024 / 1024) + " MB）");
     }
     const countRow = await db.prepare("SELECT COUNT(*) AS n FROM arena_replays WHERE deleted_at IS NULL").first<{ n: number }>();
     if ((countRow?.n ?? 0) >= ARENA_REPLAY_MAX_ROWS) throw badRequest("回放数量已达上限（" + ARENA_REPLAY_MAX_ROWS + " 份），请先删除旧的");
+    const gzBuf = await gzipText(text);
+    const bytes = gzBuf.byteLength;
     const id = crypto.randomUUID();
     const row: ArenaReplay = {
         id, competitionId, aName, bName,
@@ -1794,8 +2141,8 @@ export async function addArenaReplay(db: D1Database, bucket: R2Bucket, raw: any,
         matchId: body.matchId ? String(body.matchId).slice(0, 64) : null,
         author: user.username, authorId: user.uid ?? null, createdAt: nowIso(),
     };
-    await bucket.put(replayObjectKey(id), text, {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
+    await bucket.put(replayObjectKey(id), gzBuf, {
+        httpMetadata: { contentType: "application/gzip" },
     });
     try {
         await db.batch([

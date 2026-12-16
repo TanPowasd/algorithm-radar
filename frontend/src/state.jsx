@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, clearApiCache } from './api/client'
+import { api, clearApiCache, getApiEtag, primeApiCache } from './api/client'
 import { makeVendorOf } from './palette'
 import { createRefreshCoordinator } from './refreshCoordinator'
 import { applyUiPreferences, normalizeUiPreferences, readUiPreferences, UI_STORAGE_KEY } from './uiPreferences'
@@ -29,12 +29,88 @@ function loadCache() {
   }
 }
 
-function saveCache(data) {
-  try {
-    const records = (data.records || []).filter((record) => record.status === 'approved')
-    localStorage.setItem(LS_CACHE, JSON.stringify({ ...data, records, scope: 'public', cacheSchema: 4, cachedAt: Date.now() }))
-  } catch {
-    /* 存储满则忽略 */
+let pendingCacheTimer = null
+
+function toNicknameMap(contributors) {
+  const map = {}
+  for (const c of contributors || []) {
+    map[c.username] = { nickname: c.nickname || '', uid: c.uid ?? null, role: c.role || '' }
+  }
+  return map
+}
+
+function saveCache(payload) {
+  if (pendingCacheTimer !== null) {
+    if (typeof cancelIdleCallback === 'function' && pendingCacheTimer.idle) cancelIdleCallback(pendingCacheTimer.id)
+    else clearTimeout(pendingCacheTimer.id)
+    pendingCacheTimer = null
+  }
+  const write = () => {
+    pendingCacheTimer = null
+    try {
+      const src = payload && payload.data ? payload.data : payload
+      const records = (src.records || []).filter((record) => record.status === 'approved')
+      const entry = {
+        epoch: src.epoch,
+        revision: src.revision,
+        updatedAt: src.updatedAt,
+        problems: src.problems,
+        records,
+        ...(Array.isArray(payload?.models) ? { models: payload.models } : {}),
+        ...(Array.isArray(payload?.contributors) ? { contributors: payload.contributors } : {}),
+        ...(payload?.etags ? { etags: payload.etags } : {}),
+        scope: 'public',
+        cacheSchema: 4,
+        cachedAt: Date.now(),
+      }
+      localStorage.setItem(LS_CACHE, JSON.stringify(entry))
+    } catch {
+      /* 存储满则忽略 */
+    }
+  }
+  if (typeof requestIdleCallback === 'function') {
+    pendingCacheTimer = { idle: true, id: requestIdleCallback(write, { timeout: 1500 }) }
+  } else {
+    pendingCacheTimer = { idle: false, id: setTimeout(write, 0) }
+  }
+}
+
+function primeFromLocalCache(cached) {
+  if (!cached) return
+  const etags = cached.etags || {}
+  const publicData = {
+    epoch: cached.epoch,
+    revision: cached.revision,
+    scope: 'public',
+    updatedAt: cached.updatedAt || '',
+    records: cached.records || [],
+    problems: cached.problems || {},
+  }
+  if (etags.data) primeApiCache('/api/data?view=compact', etags.data, publicData)
+  if (etags.models && Array.isArray(cached.models)) {
+    primeApiCache('/api/models', etags.models, { models: cached.models })
+  }
+  if (etags.contributors && Array.isArray(cached.contributors)) {
+    primeApiCache('/api/contributors', etags.contributors, { contributors: cached.contributors })
+  }
+  if (etags.bootstrap && Array.isArray(cached.models) && Array.isArray(cached.contributors)) {
+    primeApiCache('/api/bootstrap?view=compact', etags.bootstrap, {
+      ok: true,
+      session: {
+        loggedIn: false,
+        uid: null,
+        username: '',
+        nickname: '',
+        role: '',
+        admin: false,
+        canSetup: false,
+        configured: true,
+      },
+      data: publicData,
+      models: cached.models,
+      contributors: cached.contributors,
+      etags,
+    })
   }
 }
 
@@ -65,10 +141,11 @@ const prefersDark = () => {
 }
 
 export function AppProvider({ children }) {
+  const [initialCache] = useState(loadCache)
   const [session, setSession] = useState({ loggedIn: false, username: '', role: '', admin: false, canSetup: false, configured: false })
-  const [data, setData] = useState(() => loadCache() || { revision: 0, records: [], problems: {} })
-  const [models, setModels] = useState([])
-  const [nicknames, setNicknames] = useState({})
+  const [data, setData] = useState(() => initialCache || { revision: 0, records: [], problems: {} })
+  const [models, setModels] = useState(() => (Array.isArray(initialCache?.models) ? initialCache.models : []))
+  const [nicknames, setNicknames] = useState(() => (Array.isArray(initialCache?.contributors) ? toNicknameMap(initialCache.contributors) : {}))
   const [offline, setOffline] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [authOpen, setAuthOpen] = useState(false)
@@ -77,7 +154,8 @@ export function AppProvider({ children }) {
   const sessionScope = useRef('public')
   const authGeneration = useRef(0)
   const detailCache = useRef(new Map())
-  const validatorRef = useRef('')
+  const validatorRef = useRef(initialCache ? `${initialCache.epoch || '0'}:${initialCache.revision}:public` : '')
+  const primedRef = useRef(false)
   useEffect(() => {
     const invalidate = () => {
       authGeneration.current++
@@ -194,7 +272,11 @@ export function AppProvider({ children }) {
     }
   }, [])
 
-  const dataValidatorCache = useRef('')
+  const dataValidatorCache = useRef(
+    initialCache?.etags?.bootstrap
+      ? `${initialCache.epoch || '0'}:${initialCache.revision}:public:${initialCache.etags.bootstrap}`
+      : '',
+  )
   const getProblem = useCallback(async (pid, { force = false } = {}) => {
     const key = `${validatorRef.current}:${pid}`
     if (!force && detailCache.current.has(key)) return detailCache.current.get(key)
@@ -218,11 +300,7 @@ export function AppProvider({ children }) {
   const refreshNicknames = useCallback(async () => {
     try {
       const d = await api('/api/contributors')
-      const map = {}
-      for (const c of d.contributors || []) {
-        map[c.username] = { nickname: c.nickname || '', uid: c.uid ?? null, role: c.role || '' }
-      }
-      setNicknames(map)
+      setNicknames(toNicknameMap(d.contributors))
     } catch {
       /* 断网保留现状 */
     }
@@ -234,32 +312,99 @@ export function AppProvider({ children }) {
     return (entry && entry.nickname) || username || '—'
   }, [nicknames])
 
+  const uidNicknameMap = useMemo(() => {
+    const map = new Map()
+    for (const key in nicknames) {
+      const e = nicknames[key]
+      if (e && e.uid !== null && e.uid !== undefined) map.set(e.uid, e.nickname || null)
+    }
+    return map
+  }, [nicknames])
+
   /** 按用户 id 反查显示名（审核人列用） */
   const nameByUid = useCallback((uid) => {
     if (uid === null || uid === undefined) return null
-    const entry = Object.values(nicknames).find((e) => e.uid === uid)
-    return entry ? (entry.nickname || null) : null
-  }, [nicknames])
+    return uidNicknameMap.get(uid) ?? null
+  }, [uidNicknameMap])
 
   /**
-   * 先确认身份，再读取该身份的数据；成功后并行补模型和贡献者目录。
-   * 以「/api/data 成功」为在线判据（session 失败只影响登录态显示，不判离线）。
+   * 优先走单往返聚合接口 /api/bootstrap?view=compact（一次性更新 session + data + models + nicknames）；
+   * 若受控测试环境无该端点（404）则平滑回退分步接口。
    */
   const runFullRefresh = useCallback(async () => {
-    await refreshSession()
-    const dataOk = await refreshData()
-    setLoaded(true)
-    if (dataOk) {
-      setOffline(false)
-      await Promise.all([
-        refreshModels().catch(() => {}),
-        refreshNicknames().catch(() => {}),
-      ])
-      return true
+    if (!primedRef.current) {
+      primedRef.current = true
+      primeFromLocalCache(initialCache)
     }
-    setOffline(true)
-    return false
-  }, [refreshSession, refreshData, refreshModels, refreshNicknames])
+    const generation = authGeneration.current
+    try {
+      const boot = await api('/api/bootstrap?view=compact')
+      const bootEtag = getApiEtag('/api/bootstrap?view=compact')
+      if (generation !== authGeneration.current) return false
+      const s = boot.session || { loggedIn: false, username: '', role: '', admin: false, canSetup: false, configured: true }
+      const d = boot.data || { revision: 0, records: [], problems: {} }
+      const nextModels = Array.isArray(boot.models) ? boot.models : []
+      const nextContributors = Array.isArray(boot.contributors) ? boot.contributors : []
+      const scope = s.loggedIn ? `${s.role}:${s.uid}` : 'public'
+      if (sessionScope.current !== scope) {
+        sessionScope.current = scope
+        authGeneration.current++
+        clearApiCache()
+        detailCache.current.clear()
+        if (bootEtag) primeApiCache('/api/bootstrap?view=compact', bootEtag, boot)
+      }
+      if (boot.etags?.data) primeApiCache('/api/data?view=compact', boot.etags.data, d)
+      if (boot.etags?.models) primeApiCache('/api/models', boot.etags.models, { models: nextModels })
+      if (boot.etags?.contributors) primeApiCache('/api/contributors', boot.etags.contributors, { contributors: nextContributors })
+
+      const validator = `${d.epoch || '0'}:${d.revision}:${d.scope || 'public'}`
+      if (validator !== validatorRef.current) {
+        detailCache.current.clear()
+        validatorRef.current = validator
+      }
+      setSession(s)
+      setData(d)
+      setModels(nextModels)
+      setNicknames(toNicknameMap(nextContributors))
+      setLoaded(true)
+      setOffline(false)
+
+      const cacheKey = `${validator}:${bootEtag || ''}`
+      if (cacheKey !== dataValidatorCache.current) {
+        const isPublic = !d.scope || d.scope === 'public'
+        saveCache({
+          data: d,
+          models: nextModels,
+          contributors: nextContributors,
+          etags: {
+            ...(isPublic && bootEtag ? { bootstrap: bootEtag } : {}),
+            ...(isPublic && boot.etags?.data ? { data: boot.etags.data } : {}),
+            ...(boot.etags?.models ? { models: boot.etags.models } : {}),
+            ...(boot.etags?.contributors ? { contributors: boot.etags.contributors } : {}),
+          },
+        })
+        dataValidatorCache.current = cacheKey
+      }
+      return true
+    } catch (err) {
+      if (err && err.status === 404) {
+        await refreshSession()
+        const dataOk = await refreshData()
+        setLoaded(true)
+        if (dataOk) {
+          setOffline(false)
+          await Promise.all([
+            refreshModels().catch(() => {}),
+            refreshNicknames().catch(() => {}),
+          ])
+          return true
+        }
+      }
+      setLoaded(true)
+      setOffline(true)
+      return false
+    }
+  }, [initialCache, refreshSession, refreshData, refreshModels, refreshNicknames])
 
   // 协调器只建一次；任务体用 setTask 在 effect 里更新（渲染期不碰 ref）
   const [coordinator] = useState(() => createRefreshCoordinator(runFullRefresh))

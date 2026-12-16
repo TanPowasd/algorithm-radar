@@ -11,6 +11,17 @@ import { useUrlState } from '../hooks/useUrlState'
 
 const PAGE_SIZE = 50
 const FILTER_KEYS = ['keyword', 'series', 'difficulty', 'category', 'result', 'thinking', 'onlyMine']
+const zhCollator = new Intl.Collator('zh-Hans-CN')
+const tsCache = new WeakMap()
+
+function cachedRecordTs(rec) {
+  let ts = tsCache.get(rec)
+  if (ts === undefined) {
+    ts = recordTs(rec)
+    tsCache.set(rec, ts)
+  }
+  return ts
+}
 
 function diffClass(d) { return `d-${d ?? 0}` }
 
@@ -132,7 +143,7 @@ export default function RecordsTable({ onOpenDetail, onEdit, isAdmin, blankEmpty
     list.sort((a, b) => {
       let va = a[key]
       let vb = b[key]
-      if (key === 'date') return (recordTs(a) - recordTs(b)) * mul
+      if (key === 'date') return (cachedRecordTs(a) - cachedRecordTs(b)) * mul
       if (key === 'difficulty') { va = va ?? -1; vb = vb ?? -1; return (va - vb) * mul }
       if (key === 'minutes' || key === 'memory') { va = va ?? -1; vb = vb ?? -1; return (va - vb) * mul }
       if (key === 'submissions') {
@@ -142,7 +153,7 @@ export default function RecordsTable({ onOpenDetail, onEdit, isAdmin, blankEmpty
       }
       va = String(va ?? '')
       vb = String(vb ?? '')
-      return va.localeCompare(vb, 'zh-Hans-CN') * mul
+      return zhCollator.compare(va, vb) * mul
     })
     return list
   }, [filtered, sort])

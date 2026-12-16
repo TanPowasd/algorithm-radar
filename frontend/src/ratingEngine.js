@@ -1,7 +1,9 @@
 import { bestThinkingCell, isApproved, matrixCell, seriesKey } from './aggregate.js'
 import {
   RATING_ANCHOR, RATING_BOOTSTRAP, RATING_MIN_PROBLEMS, RATING_PRIOR_TAU, RATING_SCALE,
-  arenaGaussian, arenaRandom, bootstrapDispersion, createIrtSolver, emptyIrtStats, ratingNormalizedScore, setIrtCell,
+  arenaGaussian, arenaRandom, bootstrapDispersion, compileIrtCells,
+  createBootstrapIrtSolver, createIrtBootstrapWorkspace, createIrtSolver,
+  emptyIrtStats, ratingNormalizedScore, setIrtCell,
 } from './score.js'
 import { RATING_VERSION } from './ratingVersion.js'
 
@@ -15,19 +17,49 @@ const now = () => performance.now()
 function graphFingerprint(keys) {
   let hash = 2166136261
   for (const key of keys) {
-    for (const c of key) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619)
+    for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619)
     hash = Math.imul(hash ^ 0, 16777619)
   }
   return hash >>> 0
+}
+
+function sameSubmissions(rawSubs, compactSubs) {
+  const len = Array.isArray(rawSubs) ? rawSubs.length : 0
+  if (len !== compactSubs.length) return false
+  for (let i = 0; i < len; i++) {
+    const raw = rawSubs[i]
+    const prev = compactSubs[i]
+    if (!Object.is(raw?.score ?? null, prev.score) || !Object.is(raw?.result, prev.result)) return false
+  }
+  return true
+}
+
+function sameSourceRecord(source, id, entry) {
+  const prev = entry.record
+  return Object.is(id, prev.id)
+    && Object.is(source.model, entry.rawModel)
+    && Object.is(source.pid, prev.pid)
+    && Object.is(source.thinking, prev.thinking)
+    && Object.is(source.status, prev.status)
+    && sameSubmissions(source.submissions, prev.submissions)
+}
+
+function sameCompactRecord(a, b) {
+  return Object.is(a.id, b.id)
+    && Object.is(a.model, b.model)
+    && Object.is(a.pid, b.pid)
+    && Object.is(a.thinking, b.thinking)
+    && Object.is(a.status, b.status)
+    && sameSubmissions(a.submissions, b.submissions)
 }
 
 export class RatingCancelled extends Error {
   constructor() { super('Rating calculation cancelled'); this.name = 'RatingCancelled' }
 }
 
-function compactRecord(record) {
+function compactRecord(record, model = seriesKey(record)) {
   return {
-    id: record.id, model: seriesKey(record), pid: record.pid, thinking: record.thinking,
+    id: record.id, model, pid: record.pid, thinking: record.thinking,
     status: record.status,
     submissions: (record.submissions || []).map((sub) => ({ score: sub.score ?? null, result: sub.result })),
   }
@@ -67,8 +99,34 @@ async function fit(stats, players, initialStrengths, initialDifficulties, opts, 
   if (!solver.converged) throw new Error('Rating did not converge within 10000 iterations')
   return {
     ratings: solver.ratings(), strengths: solver.strengths(), difficulties: solver.difficulties(),
+    theta: solver.thetaArray(),
     iterations: solver.iterations, maxDelta: solver.maxDelta, warmIterations, fallback,
   }
+}
+
+async function fitBootstrapSample(compiled, ws, multiplicity, opts, initialTheta, initialBetaByP0, cancelled, yieldState) {
+  const solve = async (initTheta, initBeta, limit) => {
+    const solver = createBootstrapIrtSolver(compiled, ws, multiplicity, {
+      ...opts, initialTheta: initTheta, initialBetaByP0: initBeta, maxIterations: limit,
+    })
+    while (!solver.done) {
+      if (cancelled()) throw new RatingCancelled()
+      solver.advance(32)
+      if (!solver.done && now() - yieldState.lastYield >= 8) {
+        await pause()
+        yieldState.lastYield = now()
+      }
+    }
+    if (cancelled()) throw new RatingCancelled()
+    return solver
+  }
+  const hasWarm = Boolean(initialTheta?.length)
+  let solver = await solve(initialTheta, initialBetaByP0, hasWarm ? 2000 : 10000)
+  if (!solver.converged && hasWarm) {
+    solver = await solve(null, null, 10000)
+  }
+  if (!solver.converged) throw new Error('Rating did not converge within 10000 iterations')
+  return solver
 }
 
 /** One engine belongs to one epoch, visibility scope, and matrix metric. */
@@ -88,9 +146,12 @@ export class IncrementalRatingEngine {
     this.stats = emptyIrtStats()
     this.strengths = new Map()
     this.difficulties = new Map()
+    this.pointTheta = null
     this.ratings = new Map()
     this.samples = []
     this.sampleCellKeys = []
+    this.compiled = null
+    this.cellSlotById = null
     this.graphFingerprint = 0
     this.lastDiagnostics = {}
     this.ready = false
@@ -99,7 +160,12 @@ export class IncrementalRatingEngine {
 
   update(records, problems) {
     const affected = new Set(), seen = new Set()
-    const nextProblems = new Set(Object.values(problems || {}).map((problem) => problem.pid).filter(Boolean))
+    const nextProblems = new Set()
+    if (problems) {
+      for (const problem of Object.values(problems)) {
+        if (problem?.pid) nextProblems.add(problem.pid)
+      }
+    }
     const touch = (record) => affected.add(cellKey(record.model, record.pid))
     const remove = (id, old) => {
       this.cells.get(cellKey(old.record.model, old.record.pid))?.records.delete(id)
@@ -113,10 +179,13 @@ export class IncrementalRatingEngine {
       const id = source.id ?? `anonymous:${i}`
       if (seen.has(id)) throw new Error('Duplicate record id in rating input')
       seen.add(id)
-      const record = compactRecord(source)
-      const fingerprint = JSON.stringify(record)
       const old = this.records.get(id)
-      if (old?.fingerprint === fingerprint) continue
+      if (old && sameSourceRecord(source, id, old)) continue
+      const record = compactRecord(source)
+      if (old && sameCompactRecord(record, old.record)) {
+        old.rawModel = source.model
+        continue
+      }
       changedRecords++
       if (old) remove(id, old)
       const key = cellKey(record.model, record.pid)
@@ -128,14 +197,16 @@ export class IncrementalRatingEngine {
         this.byProblem.get(record.pid).set(record.model, cell)
       }
       cell.records.set(id, record)
-      this.records.set(id, { record, fingerprint })
+      this.records.set(id, { record, rawModel: source.model })
       touch(record)
     }
     for (const [id, old] of this.records) {
       if (!seen.has(id)) { changedRecords++; remove(id, old) }
     }
-    for (const [key, cell] of this.cells) {
-      if (this.problemIds.has(cell.pid) !== nextProblems.has(cell.pid)) affected.add(key)
+    if (this.problemIds.size !== nextProblems.size || [...this.problemIds].some((pid) => !nextProblems.has(pid))) {
+      for (const [key, cell] of this.cells) {
+        if (this.problemIds.has(cell.pid) !== nextProblems.has(cell.pid)) affected.add(key)
+      }
     }
     this.problemIds = nextProblems
 
@@ -235,13 +306,15 @@ export class IncrementalRatingEngine {
       this.samples = []
       this.sampleCellKeys = [...this.activeCells.keys()].sort()
       this.graphFingerprint = graphFingerprint(this.sampleCellKeys)
-    } else if (changes.length && this.samples.length) {
-      const cellIndex = new Map(this.sampleCellKeys.map((id, i) => [id, i]))
-      for (const sample of this.samples) {
-        if (!sample) continue
-        for (const change of changes) {
-          const count = sample.multiplicity[cellIndex.get(change.id)]
-          if (count > 0) setIrtCell(sample.stats, change.next, count)
+      this.compiled = null
+      this.cellSlotById = null
+      this.pointTheta = null
+    } else if (changes.length && this.compiled && this.cellSlotById) {
+      for (let i = 0; i < changes.length; i++) {
+        const change = changes[i]
+        const slot = this.cellSlotById.get(change.id)
+        if (slot !== undefined && slot >= 0) {
+          this.compiled.baseY[slot] = Math.max(1e-6, Math.min(1 - 1e-6, change.next.y))
         }
       }
     }
@@ -261,22 +334,27 @@ export class IncrementalRatingEngine {
     const anchor = this.opts.anchor ?? RATING_ANCHOR
     const scale = this.opts.scale ?? RATING_SCALE
     const minProblems = this.opts.minProblems ?? RATING_MIN_PROBLEMS
-    return new Map([...fitted].map(([model, rating]) => {
+    const gamesByModel = new Map()
+    for (const byModel of this.activeByProblem.values()) {
+      const opp = byModel.size - 1
+      if (opp <= 0) continue
+      for (const m of byModel.keys()) gamesByModel.set(m, (gamesByModel.get(m) || 0) + opp)
+    }
+    const out = new Map()
+    for (const [model, rating] of fitted) {
       const mStat = this.stats.models.get(model)
       const problems = mStat?.problems || 0
-      let games = 0
-      for (const byModel of this.activeByProblem.values()) {
-        if (byModel.has(model)) games += byModel.size - 1
-      }
+      const games = gamesByModel.get(model) || 0
       const share = mStat?.wy || 0
       const avgMastery = problems ? share / problems : null
       const winShare = 1 / (1 + Math.pow(10, -(rating - anchor) / scale))
       const lowSample = problems < minProblems
-      return [model, {
+      out.set(model, {
         rating, problems, games, share, avgMastery, winShare, lowSample, variance: null, sd: null, lo: null, hi: null,
         status: lowSample ? `样本少(${problems} 题)` : '正式榜',
-      }]
-    }))
+      })
+    }
+    return out
   }
 
   async calculate(records, problems, { emit = () => {}, cancelled = () => false } = {}) {
@@ -296,6 +374,9 @@ export class IncrementalRatingEngine {
       this.ratings = new Map()
       this.strengths = new Map()
       this.difficulties = new Map()
+      this.pointTheta = null
+      this.compiled = null
+      this.cellSlotById = null
       this.ready = true
       this.pointCurrent = true
       this.lastDiagnostics = { ...diagnostics, pointMs: now() - started, elapsedMs: now() - started }
@@ -306,6 +387,7 @@ export class IncrementalRatingEngine {
       const fitted = await fit(this.stats, players, this.strengths, this.difficulties, this.opts, cancelled)
       this.strengths = fitted.strengths
       this.difficulties = fitted.difficulties
+      this.pointTheta = fitted.theta
       this.ratings = this.pointRows(fitted.ratings)
       this.pointCurrent = true
       Object.assign(diagnostics, {
@@ -316,51 +398,104 @@ export class IncrementalRatingEngine {
     diagnostics.pointMs = now() - started
     emit({ kind: 'point', ratings: this.ratings, diagnostics: { ...diagnostics } })
     if (cancelled()) throw new RatingCancelled()
+    if (this.bootstrap > 0) {
+      await pause()
+      if (cancelled()) throw new RatingCancelled()
+    }
 
-    const cells = this.sampleCellKeys.map((id) => this.activeCells.get(id))
+    const cellCount = this.sampleCellKeys.length
     const comparativeProblems = this.activeByProblem.size
-    const estimatedBytes = this.bootstrap * (cells.length * 68 + comparativeProblems * 96 + players.length * 120)
+    const estimatedBytes = this.bootstrap * (cellCount * 4 + players.length * 16 + comparativeProblems * 8 + 64)
     const retain = estimatedBytes <= (this.opts.maxBootstrapBytes ?? MAX_BOOTSTRAP_BYTES)
     const existingSamples = this.samples.filter(Boolean).length
-    const priorTau = Math.max(1e-6, Number(this.opts.priorTau) || RATING_PRIOR_TAU)
-    const priorStd = 1 / Math.sqrt(priorTau)
-    const values = new Map(players.map((model) => [model, []]))
     let sampleIterations = 0
-    let lastYield = now()
-    for (let b = 0; b < this.bootstrap; b++) {
-      if (cancelled()) throw new RatingCancelled()
-      let sample = this.samples[b]
-      if (!sample) {
-        const random = arenaRandom(`${this.seed}:${b}:${this.graphFingerprint}`)
-        const multiplicity = new Uint32Array(cells.length)
-        for (let i = 0; i < cells.length; i++) multiplicity[Math.floor(random() * cells.length)]++
-        const stats = emptyIrtStats()
-        for (let i = 0; i < cells.length; i++) {
-          if (multiplicity[i] > 0) setIrtCell(stats, cells[i], multiplicity[i])
-        }
-        const priorTargets = Float64Array.from(players, () => arenaGaussian(random) * priorStd)
-        sample = { multiplicity, priorTargets, stats, strengths: null, difficulties: null }
-        if (retain) this.samples[b] = sample
+
+    if (this.bootstrap > 0 && cellCount > 0) {
+      if (!this.compiled) {
+        const cells = this.sampleCellKeys.map((id) => this.activeCells.get(id))
+        this.compiled = compileIrtCells(players, cells)
+        const slotById = new Map()
+        for (let i = 0; i < cellCount; i++) slotById.set(this.sampleCellKeys[i], this.compiled.cellToSlot[i])
+        this.cellSlotById = slotById
       }
-      const fitted = await fit(
-        sample.stats,
-        players,
-        sample.strengths || this.strengths,
-        sample.difficulties || this.difficulties,
-        { ...this.opts, priorTargets: sample.priorTargets },
-        cancelled,
-      )
-      sampleIterations += fitted.iterations
-      sample.strengths = fitted.strengths
-      sample.difficulties = fitted.difficulties
-      for (const model of players) values.get(model).push(fitted.ratings.get(model))
-      if (now() - lastYield >= 8) { await pause(); lastYield = now() }
+      const compiled = this.compiled
+      const ws = createIrtBootstrapWorkspace(compiled)
+      const anchor = Number(this.opts.anchor ?? RATING_ANCHOR)
+      const scale = Number(this.opts.scale ?? RATING_SCALE)
+      const eloPerNat = scale / Math.LN10
+      const pointTheta = this.pointTheta?.length === players.length
+        ? this.pointTheta
+        : Float64Array.from(players, (m) => {
+          const s = this.strengths.get(m)
+          return Number.isFinite(s) && s > 0 ? Math.log(s) : 0
+        })
+      const pointBetaByP0 = new Float64Array(compiled.P0).fill(NaN)
+      for (let p0 = 0; p0 < compiled.P0; p0++) {
+        const d = this.difficulties.get(compiled.basePids[p0])
+        if (Number.isFinite(d)) pointBetaByP0[p0] = (d - anchor) / eloPerNat
+      }
+      const priorTau = Math.max(1e-6, Number(this.opts.priorTau) || RATING_PRIOR_TAU)
+      const priorStd = 1 / Math.sqrt(priorTau)
+      const sampleMatrix = players.map(() => new Float64Array(this.bootstrap))
+      const ratingBuf = new Float64Array(players.length)
+      const yieldState = { lastYield: now() }
+
+      for (let b = 0; b < this.bootstrap; b++) {
+        if (cancelled()) throw new RatingCancelled()
+        let sample = this.samples[b]
+        if (!sample) {
+          const random = arenaRandom(`${this.seed}:${b}:${this.graphFingerprint}`)
+          const multiplicity = new Uint32Array(cellCount)
+          for (let i = 0; i < cellCount; i++) multiplicity[Math.floor(random() * cellCount)]++
+          const priorTargets = new Float64Array(players.length)
+          for (let i = 0; i < players.length; i++) priorTargets[i] = arenaGaussian(random) * priorStd
+          sample = { multiplicity, priorTargets, theta: null, betaByP0: null }
+          if (retain) this.samples[b] = sample
+        }
+        const bootSolver = await fitBootstrapSample(
+          compiled,
+          ws,
+          sample.multiplicity,
+          { ...this.opts, priorTargets: sample.priorTargets },
+          sample.theta || pointTheta,
+          sample.betaByP0 || pointBetaByP0,
+          cancelled,
+          yieldState,
+        )
+        sampleIterations += bootSolver.iterations
+        if (retain) {
+          sample.theta = bootSolver.thetaArray()
+          const nextBeta = sample.betaByP0?.length === compiled.P0
+            ? sample.betaByP0
+            : new Float64Array(compiled.P0).fill(NaN)
+          bootSolver.writeBetaByP0(nextBeta)
+          sample.betaByP0 = nextBeta
+        }
+        bootSolver.writeRatings(ratingBuf)
+        for (let mi = 0; mi < players.length; mi++) sampleMatrix[mi][b] = ratingBuf[mi]
+        if (now() - yieldState.lastYield >= 8) {
+          await pause()
+          yieldState.lastYield = now()
+        }
+      }
+      if (cancelled()) throw new RatingCancelled()
+      const nextRatings = new Map()
+      for (let mi = 0; mi < players.length; mi++) {
+        const model = players[mi]
+        const row = this.ratings.get(model)
+        const { lo, hi, variance, sd } = bootstrapDispersion(sampleMatrix[mi])
+        nextRatings.set(model, { ...row, variance, sd, lo, hi })
+      }
+      this.ratings = nextRatings
+    } else {
+      if (cancelled()) throw new RatingCancelled()
+      const nextRatings = new Map()
+      for (const [model, row] of this.ratings) {
+        nextRatings.set(model, { ...row, variance: null, sd: null, lo: null, hi: null })
+      }
+      this.ratings = nextRatings
     }
-    if (cancelled()) throw new RatingCancelled()
-    this.ratings = new Map([...this.ratings].map(([model, row]) => {
-      const { lo, hi, variance, sd } = bootstrapDispersion(values.get(model))
-      return [model, { ...row, variance, sd, lo, hi }]
-    }))
+
     this.ready = true
     this.lastDiagnostics = {
       ...diagnostics, bootstrap: this.bootstrap, bootstrapReused: existingSamples === this.bootstrap,
@@ -400,6 +535,7 @@ export class IncrementalRatingEngine {
       this.ratings = ratings
       this.strengths = strengths
       this.difficulties = difficulties
+      this.pointTheta = null
       this.ready = checkpoint.ready === true
       this.pointCurrent = true
       return true

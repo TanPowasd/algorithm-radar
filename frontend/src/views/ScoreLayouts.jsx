@@ -3,11 +3,23 @@ import { ChevronRight, Plus } from 'lucide-react'
 import { bestThinkingCell, matrixCell, difficultyName } from '../aggregate'
 import PidLink from '../components/PidLink'
 
+const fmtCache = new Map()
+function getFormatter(minDigits, maxDigits) {
+  const key = `${minDigits}:${maxDigits}`
+  let fmt = fmtCache.get(key)
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits })
+    fmtCache.set(key, fmt)
+  }
+  return fmt
+}
+
 const format = (value, decimal) => {
   const digits = typeof decimal === 'number' ? decimal : decimal ? 5 : 0
-  return value == null ? '' : Number(value).toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+  return value == null ? '' : getFormatter(digits, digits).format(Number(value))
 }
-const formatDisp = (value) => value == null ? '' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: Number(value) < 10 ? 1 : 0 })
+const formatDisp = (value) => value == null ? '' : getFormatter(0, Number(value) < 10 ? 1 : 0).format(Number(value))
+const formatPct = (value) => value == null ? '' : getFormatter(0, 5).format(Number(value)) + '%'
 
 export default function ScoreLayouts({ layout, series, problems, grouped, ratings, intervalsReady, summary, mode, unitScore, decimal, url, onOpenDetail, onQuickAdd }) {
   const requested = url.get('compare', '')
@@ -42,7 +54,7 @@ export default function ScoreLayouts({ layout, series, problems, grouped, rating
         <span className="ranking-position">{index + 1}</span>
         <div className="ranking-model"><strong>{model}</strong><span className="chain">{unitScore && mode !== 'status' ? (info ? (info.problems ?? info.games) + ' 题' + (info.lowSample ? ' · 样本少' : '') : '暂无可比题目') : (raw?.total || 0) + ' 条记录'}
           {intervalsReady && info?.lo != null && <span className="ranking-ci"> · 95% {format(info.lo, false)}–{format(info.hi, false)}{info.variance != null ? ` · 方差 ${formatDisp(info.variance)} (±${formatDisp(info.sd)})` : ''}</span>}</span></div>
-        <span className="ranking-value num">{mode === 'status' && value != null ? Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 5 }) + '%' : format(value, decimal)}</span>
+        <span className="ranking-value num">{mode === 'status' && value != null ? formatPct(value) : format(value, decimal)}</span>
         <button className="icon-btn" aria-label={'比较 ' + model} title={'比较 ' + model}
           onClick={() => url.setMany({ layout: 'compare', compare: JSON.stringify([model, ...series.filter((name) => name !== model).slice(0, 1)]) })}><ChevronRight size={18} /></button>
       </div>

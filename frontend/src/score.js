@@ -418,14 +418,22 @@ export function irtStats(cells, opts = {}) {
   return stats
 }
 
-/**
- * 可中断分批推进的连续准 Rasch / 1PL IRT 阻尼牛顿求解器。
- * 严格凸目标函数保证任意初值（含极端热启动与非连通子图）收敛至唯一全局最优解，且全体算术均值精确等于 anchor。
- */
-export function createIrtSolver(players, stats, opts = {}) {
-  const list = [...new Set(players || [])].sort()
+function createCsrIrtSolver(
+  list,
+  pids,
+  pOffsets,
+  pModel,
+  pY,
+  pW,
+  mOffsets,
+  mProb,
+  mY,
+  mW,
+  opts = {},
+  activeP0 = null,
+) {
   const M = list.length
-  const mIndex = new Map(list.map((model, i) => [model, i]))
+  const P = pOffsets.length - 1
   const anchor = toNum(opts.anchor) ?? RATING_ANCHOR
   const scale = toNum(opts.scale) ?? RATING_SCALE
   const eloPerNat = scale / Math.LN10
@@ -435,24 +443,6 @@ export function createIrtSolver(players, stats, opts = {}) {
   const tolerance = toNum(opts.tolerance) ?? 0.0001
   const stableRounds = toNum(opts.stableRounds) ?? 3
   const maxIterations = toNum(opts.maxIterations) ?? 10000
-
-  const pids = []
-  const pCells = []
-  const mCells = Array.from({ length: M }, () => [])
-  for (const pid of [...(stats?.problems?.keys() || [])].sort()) {
-    const arr = []
-    for (const [model, entry] of stats.problems.get(pid)) {
-      const mi = mIndex.get(model)
-      if (mi === undefined || !(entry?.w > 0) || !Number.isFinite(entry.y)) continue
-      arr.push(mi, Math.max(1e-6, Math.min(1 - 1e-6, entry.y)), entry.w)
-    }
-    if (arr.length < 6) continue
-    const pi = pids.length
-    pids.push(pid)
-    pCells.push(arr)
-    for (let k = 0; k < arr.length; k += 3) mCells[arr[k]].push(pi, arr[k + 1], arr[k + 2])
-  }
-  const P = pids.length
 
   const targets = new Float64Array(M)
   if (opts.priorTargets && M > 0) {
@@ -467,10 +457,18 @@ export function createIrtSolver(players, stats, opts = {}) {
     for (let i = 0; i < M; i++) targets[i] -= meanP
   }
 
-  const theta = Float64Array.from(list, (model) => {
-    const value = opts.initialStrengths?.get(model)
-    return Number.isFinite(value) && value > 0 ? Math.max(-15, Math.min(15, Math.log(value))) : 0
-  })
+  const theta = new Float64Array(M)
+  if (opts.initialTheta instanceof Float64Array && opts.initialTheta.length === M) {
+    for (let i = 0; i < M; i++) {
+      const v = opts.initialTheta[i]
+      theta[i] = Number.isFinite(v) ? Math.max(-15, Math.min(15, v)) : 0
+    }
+  } else if (opts.initialStrengths) {
+    for (let i = 0; i < M; i++) {
+      const value = opts.initialStrengths.get(list[i])
+      theta[i] = Number.isFinite(value) && value > 0 ? Math.max(-15, Math.min(15, Math.log(value))) : 0
+    }
+  }
   let initShift = 0
   if (M > 0) {
     for (let i = 0; i < M; i++) initShift += theta[i]
@@ -479,18 +477,27 @@ export function createIrtSolver(players, stats, opts = {}) {
   }
 
   const beta = new Float64Array(P)
+  const initBetaByP0 = opts.initialBetaByP0 instanceof Float64Array && activeP0 ? opts.initialBetaByP0 : null
   for (let pi = 0; pi < P; pi++) {
-    const initD = opts.initialDifficulties?.get(pids[pi])
-    if (Number.isFinite(initD)) {
-      beta[pi] = Math.max(-15, Math.min(15, (initD - anchor) / eloPerNat - initShift))
-      continue
+    if (initBetaByP0) {
+      const rawB = initBetaByP0[activeP0[pi]]
+      if (Number.isFinite(rawB)) {
+        beta[pi] = Math.max(-15, Math.min(15, rawB - initShift))
+        continue
+      }
+    } else if (opts.initialDifficulties && pids) {
+      const initD = opts.initialDifficulties.get(pids[pi])
+      if (Number.isFinite(initD)) {
+        beta[pi] = Math.max(-15, Math.min(15, (initD - anchor) / eloPerNat - initShift))
+        continue
+      }
     }
-    const arr = pCells[pi]
     let wy = 0, ws = 0, wt = 0
-    for (let k = 0; k < arr.length; k += 3) {
-      wt += arr[k + 2] * theta[arr[k]]
-      wy += arr[k + 2] * arr[k + 1]
-      ws += arr[k + 2]
+    for (let k = pOffsets[pi], end = pOffsets[pi + 1]; k < end; k++) {
+      const w = pW[k]
+      wt += w * theta[pModel[k]]
+      wy += w * pY[k]
+      ws += w
     }
     const yb = Math.max(1e-6, Math.min(1 - 1e-6, wy / (ws || 1)))
     beta[pi] = wt / (ws || 1) - Math.log(yb / (1 - yb))
@@ -502,44 +509,46 @@ export function createIrtSolver(players, stats, opts = {}) {
       for (let step = 0; step < batch && iterations < maxIterations && stable < stableRounds; step++) {
         maxDelta = 0
         for (let pi = 0; pi < P; pi++) {
-          const arr = pCells[pi]
+          const start = pOffsets[pi], end = pOffsets[pi + 1]
           const b = beta[pi]
           let g = 0, h = 1e-12
-          for (let k = 0; k < arr.length; k += 3) {
-            const pr = sigmoid(theta[arr[k]] - b)
-            const w = arr[k + 2]
-            g += w * (pr - arr[k + 1])
+          for (let k = start; k < end; k++) {
+            const pr = sigmoid(theta[pModel[k]] - b)
+            const w = pW[k]
+            g += w * (pr - pY[k])
             h += w * pr * (1 - pr)
           }
           const delta = Math.max(-4, Math.min(4, g / h))
           let nb = b + delta
           if (Math.abs(delta) > 0.25) {
             let g2 = 0
-            for (let k = 0; k < arr.length; k += 3) g2 += arr[k + 2] * (sigmoid(theta[arr[k]] - nb) - arr[k + 1])
+            for (let k = start; k < end; k++) g2 += pW[k] * (sigmoid(theta[pModel[k]] - nb) - pY[k])
             if (g * g2 < 0 && Math.abs(g2) > Math.abs(g)) nb = 0.5 * (b + nb)
           }
-          maxDelta = Math.max(maxDelta, Math.abs(nb - b) * eloPerNat)
+          const stepDelta = Math.abs(nb - b) * eloPerNat
+          if (stepDelta > maxDelta) maxDelta = stepDelta
           beta[pi] = nb
         }
         let sumT = 0
         for (let mi = 0; mi < M; mi++) {
-          const arr = mCells[mi]
+          const start = mOffsets[mi], end = mOffsets[mi + 1]
           const t = theta[mi]
           let g = -prior * (t - targets[mi]), h = prior
-          for (let k = 0; k < arr.length; k += 3) {
-            const pr = sigmoid(t - beta[arr[k]])
-            const w = arr[k + 2]
-            g += w * (arr[k + 1] - pr)
+          for (let k = start; k < end; k++) {
+            const pr = sigmoid(t - beta[mProb[k]])
+            const w = mW[k]
+            g += w * (mY[k] - pr)
             h += w * pr * (1 - pr)
           }
           const delta = Math.max(-4, Math.min(4, g / h))
           let nt = t + delta
           if (Math.abs(delta) > 0.25) {
             let g2 = -prior * (nt - targets[mi])
-            for (let k = 0; k < arr.length; k += 3) g2 += arr[k + 2] * (arr[k + 1] - sigmoid(nt - beta[arr[k]]))
+            for (let k = start; k < end; k++) g2 += mW[k] * (mY[k] - sigmoid(nt - beta[mProb[k]]))
             if (g * g2 < 0 && Math.abs(g2) > Math.abs(g)) nt = 0.5 * (t + nt)
           }
-          maxDelta = Math.max(maxDelta, Math.abs(nt - t) * eloPerNat)
+          const stepDelta = Math.abs(nt - t) * eloPerNat
+          if (stepDelta > maxDelta) maxDelta = stepDelta
           theta[mi] = nt
           sumT += nt
         }
@@ -547,7 +556,8 @@ export function createIrtSolver(players, stats, opts = {}) {
         if (meanT !== 0) {
           for (let mi = 0; mi < M; mi++) theta[mi] -= meanT
           for (let pi = 0; pi < P; pi++) beta[pi] -= meanT
-          maxDelta = Math.max(maxDelta, Math.abs(meanT) * eloPerNat)
+          const shiftDelta = Math.abs(meanT) * eloPerNat
+          if (shiftDelta > maxDelta) maxDelta = shiftDelta
         }
         iterations++
         stable = maxDelta < tolerance ? stable + 1 : 0
@@ -558,10 +568,205 @@ export function createIrtSolver(players, stats, opts = {}) {
     get converged() { return !M || stable >= stableRounds },
     get iterations() { return iterations },
     get maxDelta() { return maxDelta },
+    thetaArray() { return new Float64Array(theta) },
+    writeBetaByP0(out) {
+      if (!activeP0) return out
+      for (let pi = 0; pi < P; pi++) out[activeP0[pi]] = beta[pi]
+      return out
+    },
+    writeRatings(out) {
+      for (let i = 0; i < M; i++) out[i] = anchor + eloPerNat * theta[i]
+      return out
+    },
     strengths() { return new Map(list.map((model, i) => [model, Math.exp(theta[i])])) },
     ratings() { return new Map(list.map((model, i) => [model, anchor + eloPerNat * theta[i]])) },
-    difficulties() { return new Map(pids.map((pid, i) => [pid, anchor + eloPerNat * beta[i]])) },
+    difficulties() { return new Map((pids || []).map((pid, i) => [pid, anchor + eloPerNat * beta[i]])) },
   }
+}
+
+/** 预编译观测单元格拓扑，供 200 次随机化先验自举零对象分配共享复用 */
+export function compileIrtCells(players, cells) {
+  const list = [...new Set(players || [])].sort()
+  const M = list.length
+  const mIndex = new Map(list.map((model, i) => [model, i]))
+  const byPid = new Map()
+  let validCount = 0
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i]
+    if (!cell) continue
+    const mi = mIndex.get(cell.model)
+    const y = toNum(cell.y) ?? ratingNormalizedScore(cell.score)
+    if (mi === undefined || y === null || !Number.isFinite(y)) continue
+    let bucket = byPid.get(cell.pid)
+    if (!bucket) { bucket = []; byPid.set(cell.pid, bucket) }
+    bucket.push(i, mi, Math.max(1e-6, Math.min(1 - 1e-6, y)))
+    validCount++
+  }
+  const basePids = [...byPid.keys()].sort()
+  const P0 = basePids.length
+  const pIndex = new Map(basePids.map((pid, p0) => [pid, p0]))
+  const baseOffsets = new Int32Array(P0 + 1)
+  const baseCellIdx = new Int32Array(validCount)
+  const baseModel = new Int32Array(validCount)
+  const baseY = new Float64Array(validCount)
+  const cellToSlot = new Int32Array(cells.length).fill(-1)
+  let slot = 0
+  for (let p0 = 0; p0 < P0; p0++) {
+    baseOffsets[p0] = slot
+    const bucket = byPid.get(basePids[p0])
+    for (let k = 0; k < bucket.length; k += 3) {
+      const ci = bucket[k]
+      baseCellIdx[slot] = ci
+      baseModel[slot] = bucket[k + 1]
+      baseY[slot] = bucket[k + 2]
+      cellToSlot[ci] = slot
+      slot++
+    }
+  }
+  baseOffsets[P0] = slot
+  return { list, M, P0, N: cells.length, validCount, basePids, pIndex, baseOffsets, baseCellIdx, baseModel, baseY, cellToSlot }
+}
+
+export function createIrtBootstrapWorkspace(compiled) {
+  const { M, P0, validCount } = compiled
+  return {
+    pOffsets: new Int32Array(P0 + 1),
+    activeP0: new Int32Array(P0),
+    pModel: new Int32Array(validCount),
+    pY: new Float64Array(validCount),
+    pW: new Float64Array(validCount),
+    mCounts: new Int32Array(M),
+    mOffsets: new Int32Array(M + 1),
+    mCursor: new Int32Array(M),
+    mProb: new Int32Array(validCount),
+    mY: new Float64Array(validCount),
+    mW: new Float64Array(validCount),
+  }
+}
+
+export function createBootstrapIrtSolver(compiled, ws, multiplicity, opts = {}) {
+  const { list, M, P0, baseOffsets, baseCellIdx, baseModel, baseY } = compiled
+  const { pOffsets, activeP0, pModel, pY, pW, mCounts, mOffsets, mCursor, mProb, mY, mW } = ws
+  mCounts.fill(0)
+  let P = 0
+  let nnz = 0
+  for (let p0 = 0; p0 < P0; p0++) {
+    const start = baseOffsets[p0], end = baseOffsets[p0 + 1]
+    let activeInProb = 0
+    for (let s = start; s < end; s++) {
+      if (multiplicity[baseCellIdx[s]] > 0) activeInProb++
+    }
+    if (activeInProb < 2) continue
+    activeP0[P] = p0
+    pOffsets[P] = nnz
+    P++
+    for (let s = start; s < end; s++) {
+      const count = multiplicity[baseCellIdx[s]]
+      if (count > 0) {
+        const mi = baseModel[s]
+        pModel[nnz] = mi
+        pY[nnz] = baseY[s]
+        pW[nnz] = count
+        mCounts[mi]++
+        nnz++
+      }
+    }
+  }
+  pOffsets[P] = nnz
+  let acc = 0
+  for (let mi = 0; mi < M; mi++) {
+    mOffsets[mi] = acc
+    mCursor[mi] = acc
+    acc += mCounts[mi]
+  }
+  mOffsets[M] = acc
+  for (let pi = 0; pi < P; pi++) {
+    for (let k = pOffsets[pi], end = pOffsets[pi + 1]; k < end; k++) {
+      const mi = pModel[k]
+      const pos = mCursor[mi]++
+      mProb[pos] = pi
+      mY[pos] = pY[k]
+      mW[pos] = pW[k]
+    }
+  }
+  return createCsrIrtSolver(
+    list,
+    null,
+    pOffsets.subarray(0, P + 1),
+    pModel,
+    pY,
+    pW,
+    mOffsets,
+    mProb,
+    mY,
+    mW,
+    opts,
+    activeP0,
+  )
+}
+
+/**
+ * 可中断分批推进的连续准 Rasch / 1PL IRT 阻尼牛顿求解器。
+ * 严格凸目标函数保证任意初值（含极端热启动与非连通子图）收敛至唯一全局最优解，且全体算术均值精确等于 anchor。
+ */
+export function createIrtSolver(players, stats, opts = {}) {
+  const list = [...new Set(players || [])].sort()
+  const M = list.length
+  const mIndex = new Map(list.map((model, i) => [model, i]))
+  const sortedPids = [...(stats?.problems?.keys() || [])].sort()
+  const pids = []
+  const tempPCells = []
+  const mCounts = new Int32Array(M)
+  let nnz = 0
+  for (let i = 0; i < sortedPids.length; i++) {
+    const pid = sortedPids[i]
+    const arr = []
+    for (const [model, entry] of stats.problems.get(pid)) {
+      const mi = mIndex.get(model)
+      if (mi === undefined || !(entry?.w > 0) || !Number.isFinite(entry.y)) continue
+      arr.push(mi, Math.max(1e-6, Math.min(1 - 1e-6, entry.y)), entry.w)
+    }
+    if (arr.length < 6) continue
+    pids.push(pid)
+    tempPCells.push(arr)
+    for (let k = 0; k < arr.length; k += 3) mCounts[arr[k]]++
+    nnz += arr.length / 3
+  }
+  const P = pids.length
+  const pOffsets = new Int32Array(P + 1)
+  const pModel = new Int32Array(nnz)
+  const pY = new Float64Array(nnz)
+  const pW = new Float64Array(nnz)
+  const mOffsets = new Int32Array(M + 1)
+  const mCursor = new Int32Array(M)
+  let acc = 0
+  for (let mi = 0; mi < M; mi++) {
+    mOffsets[mi] = acc
+    mCursor[mi] = acc
+    acc += mCounts[mi]
+  }
+  mOffsets[M] = acc
+  const mProb = new Int32Array(nnz)
+  const mY = new Float64Array(nnz)
+  const mW = new Float64Array(nnz)
+  let idx = 0
+  for (let pi = 0; pi < P; pi++) {
+    pOffsets[pi] = idx
+    const arr = tempPCells[pi]
+    for (let k = 0; k < arr.length; k += 3) {
+      const mi = arr[k], y = arr[k + 1], w = arr[k + 2]
+      pModel[idx] = mi
+      pY[idx] = y
+      pW[idx] = w
+      const pos = mCursor[mi]++
+      mProb[pos] = pi
+      mY[pos] = y
+      mW[pos] = w
+      idx++
+    }
+  }
+  pOffsets[P] = idx
+  return createCsrIrtSolver(list, pids, pOffsets, pModel, pY, pW, mOffsets, mProb, mY, mW, opts)
 }
 
 /** 同步求解连续准 Rasch IRT 模型，返回各模型天梯分 Map（均值锚定 RATING_ANCHOR） */
@@ -580,7 +785,16 @@ export function irtFit(players, statsOrCells, opts = {}) {
  * 采用两遍中心化平方和消除大基数截断误差；样本为空时全部返回 null。
  */
 export function bootstrapDispersion(samples) {
-  const arr = Array.isArray(samples) ? samples.filter(Number.isFinite).sort((a, b) => a - b) : []
+  let arr
+  if (samples instanceof Float64Array) {
+    let allFinite = true
+    for (let i = 0; i < samples.length; i++) {
+      if (!Number.isFinite(samples[i])) { allFinite = false; break }
+    }
+    arr = allFinite ? new Float64Array(samples).sort() : Float64Array.from([...samples].filter(Number.isFinite)).sort()
+  } else {
+    arr = Array.isArray(samples) ? samples.filter(Number.isFinite).sort((a, b) => a - b) : []
+  }
   const n = arr.length
   if (!n) return { lo: null, hi: null, variance: null, sd: null }
   const lo = arr[Math.floor(n * 0.025)]
@@ -616,43 +830,58 @@ export function irtRating(byProblem, opts = {}) {
   const players = [...stats.models.keys()].sort()
   const out = new Map()
   if (!players.length) return out
+  const anchor = toNum(opts.anchor) ?? RATING_ANCHOR
+  const scale = toNum(opts.scale) ?? RATING_SCALE
+  const eloPerNat = scale / Math.LN10
   const solver = createIrtSolver(players, stats, opts)
   while (!solver.done) solver.advance(128)
   const fit = solver.ratings()
-  const initStrengths = solver.strengths()
+  const initTheta = solver.thetaArray()
   const initDiffs = solver.difficulties()
-  const boots = toNum(opts.bootstrap) ?? RATING_BOOTSTRAP
+  const boots = Math.max(0, Math.floor(toNum(opts.bootstrap) ?? RATING_BOOTSTRAP))
   const priorTau = Math.max(1e-6, toNum(opts.priorTau) ?? RATING_PRIOR_TAU)
   const priorStd = 1 / Math.sqrt(priorTau)
-  const samples = new Map(players.map((m) => [m, []]))
-  const seedBase = opts.seed === undefined ? null : String(opts.seed)
-  for (let b = 0; b < boots && cells.length; b++) {
-    const random = seedBase === null ? Math.random : arenaRandom(`${seedBase}:${b}`)
-    const sampleStats = emptyIrtStats()
-    const counts = new Uint32Array(cells.length)
-    for (let i = 0; i < cells.length; i++) counts[Math.floor(random() * cells.length)]++
-    for (let i = 0; i < cells.length; i++) {
-      if (counts[i] > 0) setIrtCell(sampleStats, cells[i], counts[i])
+  const sampleMatrix = players.map(() => new Float64Array(boots))
+  if (boots > 0 && cells.length) {
+    const compiled = compileIrtCells(players, cells)
+    const ws = createIrtBootstrapWorkspace(compiled)
+    const initBetaByP0 = new Float64Array(compiled.P0).fill(NaN)
+    for (let p0 = 0; p0 < compiled.P0; p0++) {
+      const d = initDiffs.get(compiled.basePids[p0])
+      if (Number.isFinite(d)) initBetaByP0[p0] = (d - anchor) / eloPerNat
     }
-    const priorTargets = Float64Array.from(players, () => arenaGaussian(random) * priorStd)
-    const bootSolver = createIrtSolver(players, sampleStats, {
-      ...opts, priorTargets, initialStrengths: initStrengths, initialDifficulties: initDiffs,
-    })
-    while (!bootSolver.done) bootSolver.advance(128)
-    const r = bootSolver.ratings()
-    for (const m of players) samples.get(m).push(r.get(m))
+    const counts = new Uint32Array(cells.length)
+    const priorTargets = new Float64Array(players.length)
+    const ratingBuf = new Float64Array(players.length)
+    const seedBase = opts.seed === undefined ? null : String(opts.seed)
+    for (let b = 0; b < boots; b++) {
+      const random = seedBase === null ? Math.random : arenaRandom(`${seedBase}:${b}`)
+      counts.fill(0)
+      for (let i = 0; i < cells.length; i++) counts[Math.floor(random() * cells.length)]++
+      for (let i = 0; i < players.length; i++) priorTargets[i] = arenaGaussian(random) * priorStd
+      const bootSolver = createBootstrapIrtSolver(compiled, ws, counts, {
+        ...opts, priorTargets, initialTheta: initTheta, initialBetaByP0: initBetaByP0,
+      })
+      while (!bootSolver.done) bootSolver.advance(128)
+      bootSolver.writeRatings(ratingBuf)
+      for (let mi = 0; mi < players.length; mi++) sampleMatrix[mi][b] = ratingBuf[mi]
+    }
   }
-  const anchor = toNum(opts.anchor) ?? RATING_ANCHOR
-  const scale = toNum(opts.scale) ?? RATING_SCALE
+  const gamesByModel = new Map()
+  for (const byModel of stats.problems.values()) {
+    const opp = byModel.size - 1
+    if (opp <= 0) continue
+    for (const m of byModel.keys()) gamesByModel.set(m, (gamesByModel.get(m) || 0) + opp)
+  }
   const minProblems = toNum(opts.minProblems) ?? RATING_MIN_PROBLEMS
-  for (const m of players) {
-    const { lo, hi, variance, sd } = bootstrapDispersion(samples.get(m))
+  for (let mi = 0; mi < players.length; mi++) {
+    const m = players[mi]
+    const { lo, hi, variance, sd } = boots > 0 && cells.length
+      ? bootstrapDispersion(sampleMatrix[mi])
+      : { lo: null, hi: null, variance: null, sd: null }
     const mStat = stats.models.get(m)
     const problems = mStat?.problems || 0
-    let games = 0
-    for (const byModel of stats.problems.values()) {
-      if (byModel.has(m)) games += byModel.size - 1
-    }
+    const games = gamesByModel.get(m) || 0
     const share = mStat?.wy || 0
     const rating = fit.get(m)
     const winShare = 1 / (1 + Math.pow(10, -(rating - anchor) / scale))

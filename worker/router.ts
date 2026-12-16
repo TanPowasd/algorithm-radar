@@ -5,7 +5,7 @@
 import {
     adminSetPassword, approveUser, AuthUser, authenticate, changePassword, countUsers, createToken, csrfCookie,
     CSRF_COOKIE, CSRF_HEADER, constantTimeEqual, cookieValue, deleteUser, findById, isAtLeast,
-    listActiveContributors, listUsers, newCsrfToken, registerUser, rejectUser,
+    listUsers, newCsrfToken, registerUser, rejectUser,
     renewAfter, revokeAllSessions, sessionCookie, SESSION_COOKIE, SessionData, setRole, setupOwner, updateNickname, verifyToken,
     configurePasswordHashing,
 } from "./auth";
@@ -262,6 +262,40 @@ async function resolveCompetitionId(ctx: any, raw: unknown): Promise<string> {
     return id;
 }
 
+/** 解析比赛参数并顺带返回已知 revision（有显式 slug/id 时单次查询同时取 id 与 arena_revision） */
+async function resolveCompetitionTarget(
+    ctx: RouteCtx,
+    raw: unknown,
+): Promise<{ cid: string; knownRevision: number | null }> {
+    const key = String(raw ?? "").trim().toLowerCase();
+    if (!key) return { cid: store.DEFAULT_COMPETITION, knownRevision: null };
+    const header = await store.lookupCompetitionHeader(ctx.env.DB, key);
+    if (!header) throw new ApiError(404, "没找到比赛 " + key);
+    return { cid: header.competition.id, knownRevision: header.revision };
+}
+
+async function maybeRenewSessionCookie(ctx: RouteCtx): Promise<void> {
+    if (ctx.session && Date.now() / 1000 - ctx.session.iat > renewAfter()) {
+        ctx.cookies.push(sessionCookie(await createToken(ctx.env.DB, ctx.session.user, ctx.session.oi), false, ctx.secure));
+    }
+}
+
+async function buildSessionPayload(ctx: RouteCtx, userCount: number) {
+    await maybeRenewSessionCookie(ctx);
+    // canSetup 面向「唯一初始化场景」：不泄露 SETUP_TOKEN 是否已配置（渗透报告 medium-4）
+    return {
+        loggedIn: !!ctx.user,
+        uid: ctx.user?.uid ?? null,
+        username: ctx.user?.username ?? "",
+        nickname: ctx.user?.nickname ?? "",
+        role: ctx.user?.role ?? "",
+        admin: isAtLeast(ctx.user, "admin"),
+        canSetup: userCount === 0,
+        configured: userCount > 0,
+        csrfToken: ctx.csrf,
+    };
+}
+
 function competitionEtag(kind: string, revision: number, shape: unknown): string {
     return `"arena:${kind}:${revision}:${encodeURIComponent(JSON.stringify(shape))}"`;
 }
@@ -290,22 +324,7 @@ const routes: Route[] = [
 
     { method: "GET", path: "/api/session", role: null, handler: async (ctx) => {
         const userCount = await countUsers(ctx.env.DB);
-        // 会话签发超过阈值时自动续签（重发 Cookie）
-        if (ctx.session && Date.now() / 1000 - ctx.session.iat > renewAfter()) {
-            ctx.cookies.push(sessionCookie(await createToken(ctx.env.DB, ctx.session.user, ctx.session.oi), false, ctx.secure));
-        }
-        // canSetup 面向「唯一初始化场景」：不泄露 SETUP_TOKEN 是否已配置（渗透报告 medium-4）
-        return {
-            loggedIn: !!ctx.user,
-            uid: ctx.user?.uid ?? null,
-            username: ctx.user?.username ?? "",
-            nickname: ctx.user?.nickname ?? "",
-            role: ctx.user?.role ?? "",
-            admin: isAtLeast(ctx.user, "admin"),
-            canSetup: userCount === 0,
-            configured: userCount > 0,
-            csrfToken: ctx.csrf,
-        };
+        return buildSessionPayload(ctx, userCount);
     } },
 
     { method: "POST", path: "/api/setup", role: null, handler: async (ctx) => {
@@ -385,30 +404,99 @@ const routes: Route[] = [
         return { ok: true, message: "注册成功，请等待站长审核" };
     } },
 
-    /** 数据快照（ETag/304）：先用一次 meta 读做条件请求判定（命中即 304，完全不扫 records/problems），
+    /** 首屏聚合启动接口：单次 HTTP + 单次原子 D1 batch 取齐 session + data + models + contributors，支持跨刷新 ETag/304 */
+    { method: "GET", path: "/api/bootstrap", role: null, handler: async (ctx) => {
+        const adminLike = isAtLeast(ctx.user, "admin");
+        const scope = adminLike ? "admin" : ctx.user ? `user:${ctx.user.uid}` : "public";
+        const userSig = ctx.user
+            ? `:${store.fnv1aHex(`${ctx.user.uid}:${ctx.user.username}:${ctx.user.nickname ?? ""}:${ctx.user.role}`)}`
+            : "";
+        const compact = ctx.url.searchParams.get("view") === "compact";
+        const view = compact ? "compact" : "full";
+        const suffix = `${scope}${userSig}:${view}`;
+        const cacheHeaders = { "Cache-Control": "private, no-cache", Vary: "Cookie" };
+        if (ctx.req.headers.has("If-None-Match") || (scope === "public" && store.hasCachedPublicBootstrap(ctx.env.DB, compact))) {
+            const v = await store.readBootstrapValidator(ctx.env.DB);
+            const preflight = `"boot:${v.epoch}:${v.revision}:${v.usersHash}-${suffix}"`;
+            if (conditionMatches(ctx, preflight)) {
+                await maybeRenewSessionCookie(ctx);
+                return new Response(null, { status: 304, headers: { ETag: preflight, ...cacheHeaders } });
+            }
+            if (scope === "public") {
+                const cached = store.getCachedPublicBootstrap(ctx.env.DB, `${v.epoch}:${v.revision}:${v.usersHash}`, compact);
+                if (cached) {
+                    const sessionJson = JSON.stringify(await buildSessionPayload(ctx, cached.userCount));
+                    const etagsJson = JSON.stringify({
+                        data: `"${v.epoch}:${v.revision}-public:${view}"`,
+                        models: `"models:${v.epoch}:${v.revision}"`,
+                        contributors: `"contributors:${v.epoch}:${v.revision}:${v.usersHash}"`,
+                    });
+                    const body = `{"ok":true,"session":${sessionJson},"data":${cached.dataJson},"models":${cached.modelsJson},"contributors":${cached.contributorsJson},"etags":${etagsJson}}`;
+                    return new Response(body, {
+                        headers: { "Content-Type": "application/json;charset=UTF-8", ETag: preflight, ...cacheHeaders },
+                    });
+                }
+            }
+        }
+        const snap = await store.bootstrapSnapshot(ctx.env.DB, ctx.user?.uid ?? null, adminLike, { compact, scope });
+        const etag = `"boot:${snap.epoch}:${snap.revision}:${snap.usersHash}-${suffix}"`;
+        if (conditionMatches(ctx, etag)) {
+            await maybeRenewSessionCookie(ctx);
+            return new Response(null, { status: 304, headers: { ETag: etag, ...cacheHeaders } });
+        }
+        const sessionJson = JSON.stringify(await buildSessionPayload(ctx, snap.userCount));
+        const etagsJson = JSON.stringify({
+            data: `"${snap.epoch}:${snap.revision}-${scope}:${view}"`,
+            models: `"models:${snap.epoch}:${snap.revision}"`,
+            contributors: `"contributors:${snap.epoch}:${snap.revision}:${snap.usersHash}"`,
+        });
+        const body = `{"ok":true,"session":${sessionJson},"data":${snap.dataJson},"models":${snap.modelsJson},"contributors":${snap.contributorsJson},"etags":${etagsJson}}`;
+        return new Response(body, {
+            headers: { "Content-Type": "application/json;charset=UTF-8", ETag: etag, ...cacheHeaders },
+        });
+    } },
+
+    /** 数据快照（ETag/304）：携带 If-None-Match 或命中公开缓存时才先做 meta 预检（命中即 304，不扫 records/problems），
      *  校验器 = "<cache_epoch>:<revision>-角色"，破坏性操作会换 epoch，杜绝 revision 归零撞旧 ETag */
     { method: "GET", path: "/api/data", role: null, handler: async (ctx) => {
         const adminLike = isAtLeast(ctx.user, "admin");
         const scope = adminLike ? "admin" : ctx.user ? `user:${ctx.user.uid}` : "public";
-        const view = ctx.url.searchParams.get("view") === "compact" ? "compact" : "full";
+        const compact = ctx.url.searchParams.get("view") === "compact";
+        const view = compact ? "compact" : "full";
         const suffix = `${scope}:${view}`;
         const cacheHeaders = { "Cache-Control": "private, no-cache", Vary: "Cookie" };
-        const preflight = `"${await store.readValidator(ctx.env.DB)}-${suffix}"`;
-        if (conditionMatches(ctx, preflight)) {
-            return new Response(null, { status: 304, headers: { ETag: preflight, ...cacheHeaders } });
+        if (ctx.req.headers.has("If-None-Match") || (scope === "public" && store.hasCachedPublicData(ctx.env.DB, compact))) {
+            const validator = await store.readValidator(ctx.env.DB);
+            const preflight = `"${validator}-${suffix}"`;
+            if (conditionMatches(ctx, preflight)) {
+                return new Response(null, { status: 304, headers: { ETag: preflight, ...cacheHeaders } });
+            }
+            if (scope === "public") {
+                const cachedBody = store.getCachedPublicData(ctx.env.DB, validator, compact);
+                if (cachedBody !== null) {
+                    return new Response(cachedBody, {
+                        headers: { "Content-Type": "application/json;charset=UTF-8", ETag: preflight, ...cacheHeaders },
+                    });
+                }
+            }
         }
-        const snap = await store.snapshot(ctx.env.DB, ctx.user?.uid ?? null, adminLike, { compact: view === "compact" });
-        const etag = `"${snap.epoch}:${snap.revision}-${suffix}"`;
+        const snap = await store.snapshot(ctx.env.DB, ctx.user?.uid ?? null, adminLike, { compact });
+        const validator = `${snap.epoch}:${snap.revision}`;
+        const etag = `"${validator}-${suffix}"`;
         if (conditionMatches(ctx, etag)) {
             return new Response(null, { status: 304, headers: { ETag: etag, ...cacheHeaders } });
         }
-        const problems = view === "compact" ? Object.fromEntries(Object.entries(snap.problems).map(([pid, problem]) => {
+        const problems = compact ? Object.fromEntries(Object.entries(snap.problems).map(([pid, problem]) => {
             const { content: _content, ...summary } = problem;
             return [pid, { ...summary, hasPrompt: Boolean(summary.prompt.trim()) }];
         })) : snap.problems;
-        return new Response(JSON.stringify({
+        const body = JSON.stringify({
             epoch: snap.epoch, revision: snap.revision, scope, updatedAt: snap.updatedAt, records: snap.records, problems,
-        }), {
+        });
+        if (scope === "public") {
+            store.setCachedPublicData(ctx.env.DB, validator, compact, body);
+        }
+        return new Response(body, {
             headers: {
                 "Content-Type": "application/json;charset=UTF-8",
                 ETag: etag,
@@ -534,45 +622,43 @@ const routes: Route[] = [
         return { ok: true, revision };
     } },
 
-    { method: "GET", path: "/api/models", role: null, handler: async (ctx) => ({
-        models: await store.listModels(ctx.env.DB),
-    }) },
+    { method: "GET", path: "/api/models", role: null, handler: async (ctx) => {
+        const cacheHeaders = { "Cache-Control": "private, no-cache", Vary: "Cookie" };
+        if (ctx.req.headers.has("If-None-Match")) {
+            const preflight = `"models:${await store.readValidator(ctx.env.DB)}"`;
+            if (conditionMatches(ctx, preflight)) {
+                return new Response(null, { status: 304, headers: { ETag: preflight, ...cacheHeaders } });
+            }
+        }
+        const snap = await store.modelsSnapshot(ctx.env.DB);
+        const etag = `"models:${snap.validator}"`;
+        if (conditionMatches(ctx, etag)) {
+            return new Response(null, { status: 304, headers: { ETag: etag, ...cacheHeaders } });
+        }
+        return new Response(JSON.stringify({ models: snap.models }), {
+            headers: { "Content-Type": "application/json;charset=UTF-8", ETag: etag, ...cacheHeaders },
+        });
+    } },
 
-    /** 贡献者名册（公开）：两条聚合 SQL（按 author 分组 + 「全民制作人」整体）出结果，
-     *  旧实现调 store.snapshot() 拉全库再在 JS 里数 —— 公开端点 + 全表读，是个放大面。
+    /** 贡献者名册（公开）：单批 D1 聚合 SQL（按 author 分组 + 「全民制作人」整体）+ ETag/304 支持。
      *  口径与游客视角一致：approved 且题目已收录且模型已收录。 */
     { method: "GET", path: "/api/contributors", role: null, handler: async (ctx) => {
-        const [users, stats, legacy] = await Promise.all([
-            listActiveContributors(ctx.env.DB),
-            store.contributorStats(ctx.env.DB),
-            store.legacyContributorStats(ctx.env.DB),
-        ]);
-        const byUid = new Map(stats.map((s) => [s.uid, s]));
-        const contributors: Array<{
-            uid: number | null; username: string; nickname: string; role: string; joinedAt: string;
-            contributions: number; problems: number; models: number; lastDate: string;
-        }> = users.map((u) => {
-            const b = byUid.get(u.id);
-            return {
-                uid: u.id,
-                username: u.username,
-                nickname: u.nickname ?? "",
-                role: u.role,
-                joinedAt: u.joinedAt,
-                contributions: b?.total ?? 0,
-                problems: b?.problems ?? 0,
-                models: b?.models ?? 0,
-                lastDate: b?.lastDate ?? "",
-            };
-        });
-        if (legacy.total > 0) {
-            contributors.push({
-                uid: null, username: "全民制作人", nickname: "", role: "legacy", joinedAt: "",
-                contributions: legacy.total, problems: legacy.problems, models: legacy.models,
-                lastDate: legacy.lastDate,
-            });
+        const cacheHeaders = { "Cache-Control": "private, no-cache", Vary: "Cookie" };
+        if (ctx.req.headers.has("If-None-Match")) {
+            const v = await store.readBootstrapValidator(ctx.env.DB);
+            const preflight = `"contributors:${v.epoch}:${v.revision}:${v.usersHash}"`;
+            if (conditionMatches(ctx, preflight)) {
+                return new Response(null, { status: 304, headers: { ETag: preflight, ...cacheHeaders } });
+            }
         }
-        return { contributors };
+        const snap = await store.contributorsSnapshot(ctx.env.DB);
+        const etag = `"contributors:${snap.epoch}:${snap.revision}:${snap.usersHash}"`;
+        if (conditionMatches(ctx, etag)) {
+            return new Response(null, { status: 304, headers: { ETag: etag, ...cacheHeaders } });
+        }
+        return new Response(JSON.stringify({ contributors: snap.contributors }), {
+            headers: { "Content-Type": "application/json;charset=UTF-8", ETag: etag, ...cacheHeaders },
+        });
     } },
 
     { method: "POST", path: "/api/models", role: "admin", handler: async (ctx) => {
@@ -776,10 +862,14 @@ const routes: Route[] = [
 
     // ---- 比赛（同一站点承载多个比赛；缺省比赛 = 农场对抗赛）----
     { method: "GET", path: "/api/competitions", role: null, handler: async (ctx) => {
-        const preflight = competitionEtag("catalog", await store.readCompetitionRevision(ctx.env.DB), "public");
-        if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
+        if (ctx.req.headers.has("If-None-Match")) {
+            const preflight = competitionEtag("catalog", await store.readCompetitionRevision(ctx.env.DB), "public");
+            if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
+        }
         const snap = await store.competitionCatalogSnapshot(ctx.env.DB);
-        return competitionResponse({ ok: true, ...snap }, competitionEtag("catalog", snap.revision, "public"));
+        const etag = competitionEtag("catalog", snap.revision, "public");
+        if (conditionMatches(ctx, etag)) return competitionResponse(null, etag, 304);
+        return competitionResponse({ ok: true, ...snap }, etag);
     } },
 
     { method: "POST", path: "/api/competitions", role: "owner", handler: async (ctx) => {
@@ -791,30 +881,41 @@ const routes: Route[] = [
     } },
 
     { method: "GET", path: "/api/competitions/:slug", role: null, handler: async (ctx) => {
-        const id = await resolveCompetitionId(ctx, ctx.params.slug);
-        const shape = ["public", id, ctx.url.searchParams.get("limit") ?? "300", ctx.url.searchParams.get("cursor") ?? ""];
-        const preflight = competitionEtag("detail", await store.readCompetitionRevision(ctx.env.DB, id), shape);
+        const slugKey = String(ctx.params.slug ?? "").trim().toLowerCase();
+        const header = await store.lookupCompetitionHeader(ctx.env.DB, slugKey || store.DEFAULT_COMPETITION);
+        if (!header) throw new ApiError(404, "没找到比赛 " + slugKey);
+        const c = header.competition;
+        const shape = ["public", c.id, ctx.url.searchParams.get("limit") ?? "300", ctx.url.searchParams.get("cursor") ?? ""];
+        const preflight = competitionEtag("detail", header.revision, shape);
         if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
-        const c = await store.getCompetition(ctx.env.DB, id);
-        if (!c) throw new ApiError(404, "没找到这个比赛");
-        const snap = await store.arenaSnapshot(ctx.env.DB, c.id, true);
+        const snap = await store.cachedArenaSnapshot(ctx.env.DB, c.id, header.revision, true);
+        const etag = competitionEtag("detail", snap.revision, shape);
+        if (conditionMatches(ctx, etag)) return competitionResponse(null, etag, 304);
         const page = store.arenaMatchPage(snap.matches, ctx.url.searchParams.get("limit"), ctx.url.searchParams.get("cursor"));
         return competitionResponse({ ok: true, competition: { ...c, matches: snap.matches.length, replays: snap.replays.length,
             lastPlayedAt: snap.matches[0]?.playedAt ?? null }, revision: snap.revision, ...page,
-            standings: store.cachedArenaStandings(ctx.env.DB, id, snap), replays: snap.replays.slice(0, 200) },
-        competitionEtag("detail", snap.revision, shape));
+            standings: store.cachedArenaStandings(ctx.env.DB, c.id, snap), replays: snap.replays.slice(0, 200) },
+        etag);
     } },
 
     // ---- 农场对抗赛战绩（只登记谁和谁打、谁赢了、赢了多少）----
     { method: "GET", path: "/api/arena/matches", role: null, handler: async (ctx) => {
-        const cid = await resolveCompetitionId(ctx, ctx.url.searchParams.get("competition"));
+        const { cid, knownRevision } = await resolveCompetitionTarget(ctx, ctx.url.searchParams.get("competition"));
         const shape = ["public", cid, ctx.url.searchParams.get("limit") ?? "300", ctx.url.searchParams.get("cursor") ?? ""];
-        const preflight = competitionEtag("matches", await store.readCompetitionRevision(ctx.env.DB, cid), shape);
-        if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
-        const snap = await store.arenaSnapshot(ctx.env.DB, cid);
+        let rev = knownRevision;
+        if (rev === null && (ctx.req.headers.has("If-None-Match") || store.hasCachedArenaSnapshot(ctx.env.DB, cid, false))) {
+            rev = await store.readCompetitionRevision(ctx.env.DB, cid);
+        }
+        if (rev !== null) {
+            const preflight = competitionEtag("matches", rev, shape);
+            if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
+        }
+        const snap = await store.cachedArenaSnapshot(ctx.env.DB, cid, rev, false);
+        const etag = competitionEtag("matches", snap.revision, shape);
+        if (conditionMatches(ctx, etag)) return competitionResponse(null, etag, 304);
         const page = store.arenaMatchPage(snap.matches, ctx.url.searchParams.get("limit"), ctx.url.searchParams.get("cursor"));
         return competitionResponse({ ok: true, competitionId: cid, revision: snap.revision, ...page,
-            standings: store.cachedArenaStandings(ctx.env.DB, cid, snap) }, competitionEtag("matches", snap.revision, shape));
+            standings: store.cachedArenaStandings(ctx.env.DB, cid, snap) }, etag);
     } },
 
     { method: "POST", path: "/api/arena/matches", role: "owner", handler: async (ctx) => {
@@ -835,7 +936,7 @@ const routes: Route[] = [
 
     // ---- 任选两个模型看历史交锋（公开可读）----
     { method: "GET", path: "/api/arena/h2h", role: null, handler: async (ctx) => {
-        const cid = await resolveCompetitionId(ctx, ctx.url.searchParams.get("competition"));
+        const { cid, knownRevision } = await resolveCompetitionTarget(ctx, ctx.url.searchParams.get("competition"));
         const a = String(ctx.url.searchParams.get("a") ?? "").trim();
         const b = String(ctx.url.searchParams.get("b") ?? "").trim();
         if (!a || !b) throw new ApiError(400, "请提供 a 与 b 两个模型名");
@@ -844,16 +945,24 @@ const routes: Route[] = [
         const ta = String(ctx.url.searchParams.get("aThinking") ?? "").trim().toLowerCase();
         const tb = String(ctx.url.searchParams.get("bThinking") ?? "").trim().toLowerCase();
         const shape = ["public", cid, a, b, strict, ta, tb];
-        const preflight = competitionEtag("h2h", await store.readCompetitionRevision(ctx.env.DB, cid), shape);
-        if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
-        const snap = await store.arenaSnapshot(ctx.env.DB, cid);
+        let rev = knownRevision;
+        if (rev === null && (ctx.req.headers.has("If-None-Match") || store.hasCachedArenaSnapshot(ctx.env.DB, cid, false))) {
+            rev = await store.readCompetitionRevision(ctx.env.DB, cid);
+        }
+        if (rev !== null) {
+            const preflight = competitionEtag("h2h", rev, shape);
+            if (conditionMatches(ctx, preflight)) return competitionResponse(null, preflight, 304);
+        }
+        const snap = await store.cachedArenaSnapshot(ctx.env.DB, cid, rev, false);
+        const etag = competitionEtag("h2h", snap.revision, shape);
+        if (conditionMatches(ctx, etag)) return competitionResponse(null, etag, 304);
         const rows = snap.matches;
         const h2h = store.arenaHeadToHead(rows, a, b, ta, tb, strict);
         const boards = store.cachedArenaStandings(ctx.env.DB, cid, snap);
         const eloOf = (n: string, thinking: string) => boards.find((s) => s.name.toLowerCase() === n.toLowerCase()
             && (!strict || s.thinking === thinking))?.elo ?? null;
         return competitionResponse({ ok: true, competitionId: cid, revision: snap.revision, a: h2h.a, b: h2h.b,
-            series: h2h.series, eloA: eloOf(a, ta), eloB: eloOf(b, tb) }, competitionEtag("h2h", snap.revision, shape));
+            series: h2h.series, eloA: eloOf(a, ta), eloB: eloOf(b, tb) }, etag);
     } },
 
     // ---- 批量改选手名 / 思考强度（只有站长；dryRun 只预览影响条数）----
@@ -909,7 +1018,8 @@ const routes: Route[] = [
         }
         const obj = await bucket.get(store.replayObjectKey(meta.id));
         if (!obj) throw new ApiError(404, "回放文件已不存在（可能已被清理）");
-        return new Response(obj.body, {
+        const buf = await obj.arrayBuffer();
+        return new Response(store.decodeReplayBody(buf), {
             headers: { "Content-Type": "application/json; charset=utf-8", ...cache },
         });
     } },

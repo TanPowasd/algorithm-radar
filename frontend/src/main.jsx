@@ -5,13 +5,8 @@ import { AppProvider } from './state'
 import App from './App'
 import { applyUiPreferences, readUiPreferences } from './uiPreferences'
 
-/* 自托管字体：科技感标题与等宽数值；中文正文使用系统无衬线字体。 */
-import '@fontsource/chakra-petch/latin-500.css'
-import '@fontsource/chakra-petch/latin-600.css'
-import '@fontsource/chakra-petch/latin-700.css'
-import '@fontsource/jetbrains-mono/latin-400.css'
-import '@fontsource/jetbrains-mono/latin-500.css'
-import '@fontsource/jetbrains-mono/latin-700.css'
+/* 自托管字体（仅加载 WOFF2，源自 @fontsource/chakra-petch 与 @fontsource/jetbrains-mono；中文正文使用系统无衬线字体） */
+import './fonts.css'
 
 import './styles.css'
 import './workbench.css'
